@@ -1,5 +1,5 @@
 use cargo_gpu_install::install::Install;
-use cargo_gpu_install::spirv_builder::{ShaderPanicStrategy, SpirvMetadata};
+use cargo_gpu_install::spirv_builder::{Capability, ShaderPanicStrategy, SpirvMetadata};
 use std::path::PathBuf;
 
 pub fn main() -> anyhow::Result<()> {
@@ -13,10 +13,19 @@ pub fn main() -> anyhow::Result<()> {
     let install = Install::from_shader_crate(crate_path.clone())
         .within_build_script()
         .run()?;
-    let mut builder = install.to_spirv_builder(crate_path, target);
+    let mut builder = install
+        .to_spirv_builder(crate_path, target)
+        .capability(Capability::GroupNonUniform)
+        .capability(Capability::GroupNonUniformShuffle)
+        .capability(Capability::GroupNonUniformArithmetic)
+        .capability(Capability::GroupNonUniformVote)
+        .capability(Capability::PhysicalStorageBufferAddresses)
+        .capability(Capability::VulkanMemoryModel)
+        .capability(Capability::VulkanMemoryModelDeviceScope)
+        .extension("SPV_KHR_cooperative_matrix")
+        .shader_panic_strategy(ShaderPanicStrategy::SilentExit)
+        .spirv_metadata(SpirvMetadata::Full);
     builder.build_script.defaults = true;
-    builder.shader_panic_strategy = ShaderPanicStrategy::SilentExit;
-    builder.spirv_metadata = SpirvMetadata::Full;
 
     let compile_result = builder.build()?;
     let artifact = compile_result.module.unwrap_single();
