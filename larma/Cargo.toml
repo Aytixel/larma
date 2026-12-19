@@ -17,16 +17,14 @@ larma-shaders = { path = "../larma-shaders" }
 
 # API
 ash.workspace = true
-ash-window.workspace = true
-gpu-allocator.workspace = true
 
 # math libraries
 glam.workspace = true
 bytemuck.workspace = true
 
 # other
-raw-window-handle.workspace = true
-winit.workspace = true
+log.workspace = true
+env_logger.workspace = true
 anyhow.workspace = true
 
 
