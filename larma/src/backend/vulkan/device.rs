@@ -2,6 +2,7 @@ use std::ffi::CStr;
 
 use anyhow::{Context, ensure};
 use ash::vk;
+use larma_shaders::rms_norm;
 
 use crate::backend::{
     self,
@@ -361,6 +362,143 @@ impl Device {
         }
 
         log::debug!("add dispatch: n={n} groups={}", x.len().div_ceil(256));
+
+        Ok(())
+    }
+
+    pub fn run_rms_norm(&self, x: &mut Buffer<f16>, epsilon: f32) -> anyhow::Result<()> {
+        ensure!(!x.is_empty(), "rms_norm requires at least one element");
+
+        let params = rms_norm::Params {
+            n: x.len() as u32,
+            epsilon,
+        };
+        let groups = x.len().div_ceil(256);
+
+        // buffers
+        let partials: GpuBuffer<f16> =
+            GpuBuffer::new(&self.device, &self.memory_properties, groups)?;
+
+        // compute pipelines
+        let [reduce_pipeline, normalize_pipeline] = self.create_compute_pipelines([
+            c"rms_norm::rms_norm_reduce",
+            c"rms_norm::rms_norm_normalize",
+        ])?;
+
+        // descriptor set: binding 0 -> x, binding 1 -> partials
+        let set = unsafe {
+            self.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(self.descriptor_pool)
+                    .set_layouts(&[self.set_layout]),
+            )
+        }
+        .context("descriptor set allocation")?[0];
+
+        unsafe {
+            self.device.update_descriptor_sets(
+                &[
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&[x.descriptor_buffer_info()]),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&[partials.descriptor_buffer_info()]),
+                ],
+                &[],
+            );
+        }
+
+        let fence = unsafe {
+            self.device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+        }
+        .context("fence creation")?;
+
+        {
+            let cb = self.command_pool.buffer();
+
+            unsafe {
+                self.device
+                    .begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())?;
+                self.device.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                self.device.cmd_push_constants(
+                    cb,
+                    self.layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::bytes_of(&params),
+                );
+                self.device.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[x.buffer_memory_barrier()
+                        .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                    &[],
+                );
+                self.device
+                    .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, reduce_pipeline);
+                self.device.cmd_dispatch(cb, groups as u32, 1, 1);
+                self.device.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[partials
+                        .buffer_memory_barrier()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                    &[],
+                );
+                self.device.cmd_bind_pipeline(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    normalize_pipeline,
+                );
+                self.device.cmd_dispatch(cb, groups as u32, 1, 1);
+                self.device.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[x.buffer_memory_barrier()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::HOST_READ)],
+                    &[],
+                );
+                self.device.end_command_buffer(cb)?;
+            }
+
+            unsafe {
+                self.device.queue_submit(
+                    self.queue,
+                    &[vk::SubmitInfo::default().command_buffers(&[cb])],
+                    fence,
+                )?;
+                self.device
+                    .wait_for_fences(&[fence], true, u64::MAX)
+                    .context("fence wait")?;
+            }
+        }
+
+        log::debug!("rms_norm: n={} epsilon={epsilon} groups={groups}", params.n);
 
         Ok(())
     }
