@@ -8,6 +8,7 @@ mod command;
 mod device;
 mod extensions;
 mod features;
+mod fence;
 
 const SPV_BYTES: &[u8] = include_bytes!(env!("SHADER_SPV_PATH"));
 

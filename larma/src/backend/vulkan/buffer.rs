@@ -3,6 +3,12 @@ use std::marker::PhantomData;
 use anyhow::Context;
 use ash::vk;
 
+pub trait VulkanBuffer {
+    fn descriptor_buffer_info(&self) -> vk::DescriptorBufferInfo;
+
+    fn buffer_memory_barrier(&self) -> vk::BufferMemoryBarrier2<'_>;
+}
+
 pub struct Buffer<T> {
     handle: vk::Buffer,
     device: ash::Device,
@@ -87,26 +93,28 @@ impl<T> Buffer<T> {
         self.len == 0
     }
 
-    pub fn descriptor_buffer_info(&self) -> vk::DescriptorBufferInfo {
-        vk::DescriptorBufferInfo::default()
-            .buffer(self.handle)
-            .offset(0)
-            .range(self.size)
-    }
-
-    pub fn buffer_memory_barrier(&self) -> vk::BufferMemoryBarrier<'_> {
-        vk::BufferMemoryBarrier::default()
-            .buffer(self.handle)
-            .offset(0)
-            .size(self.size)
-    }
-
     pub fn as_slice_mut(&mut self) -> &mut [T] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr.cast::<T>(), self.len) }
     }
 
     pub fn as_slice(&self) -> &[T] {
         unsafe { std::slice::from_raw_parts(self.ptr.cast::<T>(), self.len) }
+    }
+}
+
+impl<T> VulkanBuffer for Buffer<T> {
+    fn descriptor_buffer_info(&self) -> vk::DescriptorBufferInfo {
+        vk::DescriptorBufferInfo::default()
+            .buffer(self.handle)
+            .offset(0)
+            .range(self.size)
+    }
+
+    fn buffer_memory_barrier(&self) -> vk::BufferMemoryBarrier2<'_> {
+        vk::BufferMemoryBarrier2::default()
+            .buffer(self.handle)
+            .offset(0)
+            .size(self.size)
     }
 }
 
@@ -186,16 +194,18 @@ impl<T> GpuBuffer<T> {
             phantom: PhantomData::default(),
         })
     }
+}
 
-    pub fn descriptor_buffer_info(&self) -> vk::DescriptorBufferInfo {
+impl<T> VulkanBuffer for GpuBuffer<T> {
+    fn descriptor_buffer_info(&self) -> vk::DescriptorBufferInfo {
         vk::DescriptorBufferInfo::default()
             .buffer(self.handle)
             .offset(0)
             .range(self.size)
     }
 
-    pub fn buffer_memory_barrier(&self) -> vk::BufferMemoryBarrier<'_> {
-        vk::BufferMemoryBarrier::default()
+    fn buffer_memory_barrier(&self) -> vk::BufferMemoryBarrier2<'_> {
+        vk::BufferMemoryBarrier2::default()
             .buffer(self.handle)
             .offset(0)
             .size(self.size)
