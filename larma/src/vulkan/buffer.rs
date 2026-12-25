@@ -3,7 +3,7 @@ use std::marker::PhantomData;
 use anyhow::Context;
 use ash::vk;
 
-pub trait VulkanBuffer {
+pub trait BufferTrait {
     fn descriptor_buffer_info(&self) -> vk::DescriptorBufferInfo;
 
     fn buffer_memory_barrier(&self) -> vk::BufferMemoryBarrier2<'_>;
@@ -102,7 +102,7 @@ impl<T> Buffer<T> {
     }
 }
 
-impl<T> VulkanBuffer for Buffer<T> {
+impl<T> BufferTrait for Buffer<T> {
     fn descriptor_buffer_info(&self) -> vk::DescriptorBufferInfo {
         vk::DescriptorBufferInfo::default()
             .buffer(self.handle)
@@ -196,7 +196,7 @@ impl<T> GpuBuffer<T> {
     }
 }
 
-impl<T> VulkanBuffer for GpuBuffer<T> {
+impl<T> BufferTrait for GpuBuffer<T> {
     fn descriptor_buffer_info(&self) -> vk::DescriptorBufferInfo {
         vk::DescriptorBufferInfo::default()
             .buffer(self.handle)

@@ -17,7 +17,7 @@ impl Fence {
         })
     }
 
-    pub fn handle(&self) -> vk::Fence {
+    pub(super) fn handle(&self) -> vk::Fence {
         self.handle
     }
 

@@ -2,9 +2,8 @@ use std::marker::PhantomData;
 
 use anyhow::Context;
 use ash::vk;
-use bytemuck::NoUninit;
 
-use crate::backend::vulkan::{buffer::VulkanBuffer, fence::Fence};
+use crate::vulkan::fence::Fence;
 
 /// A command pool owning a single primary command buffer.
 pub struct CommandPool {
@@ -52,9 +51,9 @@ impl Drop for CommandPool {
 }
 
 pub struct CommandBuffer<'a> {
-    handle: vk::CommandBuffer,
+    pub(super) handle: vk::CommandBuffer,
     device: ash::Device,
-    buffers: Vec<&'a dyn VulkanBuffer>,
+    pub(super) buffer_memory_barriers: Vec<vk::BufferMemoryBarrier2<'a>>,
     is_dispatched: bool,
     phantom: PhantomData<&'a u8>,
 }
@@ -71,88 +70,18 @@ impl<'a> CommandBuffer<'a> {
         Ok(Self {
             handle: command_pool.buffer,
             device: command_pool.device.clone(),
-            buffers: Vec::new(),
+            buffer_memory_barriers: Vec::new(),
             is_dispatched: false,
             phantom: PhantomData::default(),
         })
     }
 
-    pub fn set_buffers(
-        &mut self,
-        layout: vk::PipelineLayout,
-        descriptor_pool: vk::DescriptorPool,
-        descriptor_set_layout: vk::DescriptorSetLayout,
-        buffers: impl IntoIterator<Item = &'a dyn VulkanBuffer>,
-    ) -> anyhow::Result<()> {
-        self.buffers.extend(buffers);
-
-        let set = unsafe {
-            self.device
-                .allocate_descriptor_sets(
-                    &vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(descriptor_pool)
-                        .set_layouts(&[descriptor_set_layout]),
-                )
-                .context("descriptor set allocation")?[0]
-        };
-
-        let buffers_info: Vec<[vk::DescriptorBufferInfo; 1]> = self
-            .buffers
-            .iter()
-            .map(|buffer| [buffer.descriptor_buffer_info()])
-            .collect();
-        let descriptor_writes: Vec<vk::WriteDescriptorSet> = buffers_info
-            .iter()
-            .enumerate()
-            .map(|(index, buffer_info)| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(index as u32)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(buffer_info)
-            })
-            .collect();
-
-        unsafe {
-            self.device.update_descriptor_sets(&descriptor_writes, &[]);
-            self.device.cmd_bind_descriptor_sets(
-                self.handle,
-                vk::PipelineBindPoint::COMPUTE,
-                layout,
-                0,
-                &[set],
-                &[],
-            );
-        }
-
-        Ok(())
-    }
-
-    pub fn set_constants<T: NoUninit>(
-        &self,
-        layout: vk::PipelineLayout,
-        constants: &T,
-    ) -> anyhow::Result<()> {
-        unsafe {
-            self.device.cmd_push_constants(
-                self.handle,
-                layout,
-                vk::ShaderStageFlags::COMPUTE,
-                0,
-                bytemuck::bytes_of(constants),
-            );
-        }
-
-        Ok(())
-    }
-
     fn barrier(&self) -> anyhow::Result<()> {
         let buffer_memory_barriers: Vec<vk::BufferMemoryBarrier2> = self
-            .buffers
+            .buffer_memory_barriers
             .iter()
-            .map(|buffer| {
-                buffer
-                    .buffer_memory_barrier()
+            .map(|buffer_memory_barrier| {
+                buffer_memory_barrier
                     .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                     .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
                     .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)

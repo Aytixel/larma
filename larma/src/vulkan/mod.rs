@@ -1,7 +1,7 @@
 use anyhow::Context;
 use ash::vk;
 
-pub use crate::backend::vulkan::{buffer::Buffer, device::Device};
+pub use crate::vulkan::{buffer::Buffer, device::Device};
 
 mod buffer;
 mod command;
@@ -9,6 +9,7 @@ mod device;
 mod extensions;
 mod features;
 mod fence;
+mod layout;
 
 const SPV_BYTES: &[u8] = include_bytes!(env!("SHADER_SPV_PATH"));
 

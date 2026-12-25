@@ -1,7 +1,17 @@
 #![no_std]
+#![feature(f16)]
 
-mod add;
-mod argmax_rows;
+pub mod add;
+pub mod argmax;
+pub mod matmul_gemm;
+pub mod matmul_gemv;
+pub mod mul;
+pub mod rms_norm;
+pub mod sigmoid;
+pub mod silu;
 
-pub use add::*;
-pub use argmax_rows::*;
+pub use add::add;
+pub use mul::mul;
+pub use rms_norm::{rms_norm_normalize, rms_norm_reduce};
+pub use sigmoid::sigmoid;
+pub use silu::silu;
