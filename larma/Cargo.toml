@@ -18,6 +18,11 @@ larma-shaders = { path = "../larma-shaders" }
 # API
 ash.workspace = true
 
+# file
+serde_json.workspace = true
+gguf-rs.workspace = true
+shimmytok.workspace = true
+
 # math libraries
 glam.workspace = true
 bytemuck.workspace = true
