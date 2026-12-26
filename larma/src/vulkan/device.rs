@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::{Context, ensure};
 use ash::vk;
-use larma_shaders::{argmax, matmul_gemm, matmul_gemv, rms_norm};
+use larma_shaders::{argmax, attention, dequant, gather, matmul_gemm, matmul_gemv, rms_norm, rope};
 
 use crate::{
     layout,
@@ -294,6 +294,119 @@ impl Device {
         self.x_inplace_operation("silu", x)
     }
 
+    pub fn rope(&self, x: &mut Buffer<f16>, params: &rope::Params) -> anyhow::Result<()> {
+        let groups = x.len().div_ceil(256) as u32;
+        let [pipeline] = self.create_compute_pipelines(&self.layouts.rope, [c"rope::rope"])?;
+
+        let mut command_buffer = self.command_pool.buffer()?;
+
+        self.layouts.rope.bind(&mut command_buffer, x, params);
+        command_buffer.dispatch(pipeline, groups, 1, 1)?;
+        command_buffer.submit(self.queue, &self.fence)?;
+
+        self.fence.wait()?;
+
+        log::debug!("rope: params={params:?}");
+
+        Ok(())
+    }
+
+    pub fn attention(
+        &self,
+        q: &Buffer<f16>,
+        k: &Buffer<f16>,
+        v: &Buffer<f16>,
+        out: &mut Buffer<f16>,
+        params: &attention::Params,
+    ) -> anyhow::Result<()> {
+        let [pipeline] =
+            self.create_compute_pipelines(&self.layouts.attention, [c"attention::attention"])?;
+
+        let mut command_buffer = self.command_pool.buffer()?;
+
+        self.layouts
+            .attention
+            .bind(&mut command_buffer, q, k, v, out, params);
+        command_buffer.dispatch(pipeline, params.n_head, 1, 1)?;
+        command_buffer.submit(self.queue, &self.fence)?;
+
+        self.fence.wait()?;
+
+        log::debug!("attention: params={params:?}");
+
+        Ok(())
+    }
+
+    /// Copy one token's embedding row from `emb` into a fresh `[hidden]` buffer.
+    pub fn gather_embed(
+        &self,
+        emb: &Buffer<f16>,
+        token: u32,
+        hidden: u32,
+    ) -> anyhow::Result<Buffer<f16>> {
+        let mut out = self.create_buffer(hidden as usize)?;
+        let params = gather::Params { token, hidden };
+        let [pipeline] =
+            self.create_compute_pipelines(&self.layouts.gather, [c"gather::gather_embed"])?;
+        let groups = hidden.div_ceil(256);
+        let mut command_buffer = self.command_pool.buffer()?;
+        self.layouts
+            .gather
+            .bind(&mut command_buffer, emb, &mut out, &params);
+        command_buffer.dispatch(pipeline, groups, 1, 1)?;
+        command_buffer.submit(self.queue, &self.fence)?;
+        self.fence.wait()?;
+        Ok(out)
+    }
+
+    /// Dequantize raw tensor bytes (as u32 words) into the preallocated `dst`
+    /// `f16` buffer laid out row-major `[out_rows, in_cols]`. `dst` must have
+    /// at least `out_rows * in_cols` elements (it may be larger and is
+    /// reused across dequants to keep VRAM low).
+    pub fn dequant_into(
+        &self,
+        raw: &Buffer<u32>,
+        kind: u32,
+        out_rows: u32,
+        in_cols: u32,
+        dst: &mut Buffer<f16>,
+    ) -> anyhow::Result<()> {
+        let numel = out_rows as usize * in_cols as usize;
+        anyhow::ensure!(dst.len() >= numel, "dequant scratch too small");
+        let params = dequant::Params {
+            kind,
+            out_rows,
+            in_cols,
+        };
+        let [pipeline] =
+            self.create_compute_pipelines(&self.layouts.dequant, [c"dequant::dequant"])?;
+        let groups = (numel as u32).div_ceil(256);
+        let mut command_buffer = self.command_pool.buffer()?;
+        self.layouts
+            .dequant
+            .bind(&mut command_buffer, raw, dst, &params);
+        command_buffer.dispatch(pipeline, groups, 1, 1)?;
+        command_buffer.submit(self.queue, &self.fence)?;
+        self.fence.wait()?;
+        log::debug!("dequant: kind={kind} {out_rows}x{in_cols}");
+        Ok(())
+    }
+
+    /// Dequantize raw tensor bytes (as u32 words) into an `f16` buffer laid
+    /// out row-major `[out_rows, in_cols]`.
+    pub fn dequant(
+        &self,
+        raw: &Buffer<u32>,
+        kind: u32,
+        out_rows: u32,
+        in_cols: u32,
+    ) -> anyhow::Result<Buffer<f16>> {
+        let numel = out_rows as usize * in_cols as usize;
+        let mut out = self.create_buffer(numel)?;
+        self.dequant_into(raw, kind, out_rows, in_cols, &mut out)?;
+        Ok(out)
+    }
+
     pub fn matmul_gemv(
         &self,
         a: &Buffer<f16>,
@@ -426,6 +539,10 @@ struct Layouts {
     matmul_gemv: MatmulGemvLayout,
     matmul_gemm: MatmulGemmLayout,
     argmax: ArgmaxLayout,
+    rope: RopeLayout,
+    attention: AttentionLayout,
+    dequant: DequantLayout,
+    gather: GatherLayout,
 }
 
 impl Layouts {
@@ -439,7 +556,11 @@ impl Layouts {
                             + RmsNormLayout::set_count()
                             + MatmulGemvLayout::set_count()
                             + MatmulGemmLayout::set_count()
-                            + ArgmaxLayout::set_count(),
+                            + ArgmaxLayout::set_count()
+                            + RopeLayout::set_count()
+                            + AttentionLayout::set_count()
+                            + DequantLayout::set_count()
+                            + GatherLayout::set_count(),
                     )
                     .pool_sizes(&[vk::DescriptorPoolSize {
                         ty: vk::DescriptorType::STORAGE_BUFFER,
@@ -448,7 +569,11 @@ impl Layouts {
                             + RmsNormLayout::binding_count()
                             + MatmulGemvLayout::binding_count()
                             + MatmulGemmLayout::binding_count()
-                            + ArgmaxLayout::binding_count(),
+                            + ArgmaxLayout::binding_count()
+                            + RopeLayout::binding_count()
+                            + AttentionLayout::binding_count()
+                            + DequantLayout::binding_count()
+                            + GatherLayout::binding_count(),
                     }]),
                 None,
             )
@@ -464,6 +589,10 @@ impl Layouts {
             matmul_gemv: MatmulGemvLayout::new(device, descriptor_pool)?,
             matmul_gemm: MatmulGemmLayout::new(device, descriptor_pool)?,
             argmax: ArgmaxLayout::new(device, descriptor_pool)?,
+            rope: RopeLayout::new(device, descriptor_pool)?,
+            attention: AttentionLayout::new(device, descriptor_pool)?,
+            dequant: DequantLayout::new(device, descriptor_pool)?,
+            gather: GatherLayout::new(device, descriptor_pool)?,
         })
     }
 }
@@ -524,5 +653,42 @@ layout! {
     set = [
         [x, partial_values, partial_indexes],
         [output, partial_values, partial_indexes]
+    ]
+}
+layout! {
+    struct RopeLayout<const params: rope::Params> {
+        x: &'a mut Buffer<f16>
+    },
+    set = [
+        [x]
+    ]
+}
+layout! {
+    struct AttentionLayout<const params: attention::Params> {
+        q: &'a Buffer<f16>,
+        k: &'a Buffer<f16>,
+        v: &'a Buffer<f16>,
+        out: &'a mut Buffer<f16>
+    },
+    set = [
+        [q, k, v, out]
+    ]
+}
+layout! {
+    struct DequantLayout<const params: dequant::Params> {
+        raw: &'a Buffer<u32>,
+        out: &'a mut Buffer<f16>
+    },
+    set = [
+        [raw, out]
+    ]
+}
+layout! {
+    struct GatherLayout<const params: gather::Params> {
+        emb: &'a Buffer<f16>,
+        out: &'a mut Buffer<f16>
+    },
+    set = [
+        [emb, out]
     ]
 }

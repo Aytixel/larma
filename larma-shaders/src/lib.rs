@@ -3,10 +3,14 @@
 
 pub mod add;
 pub mod argmax;
+pub mod attention;
+pub mod dequant;
+pub mod gather;
 pub mod matmul_gemm;
 pub mod matmul_gemv;
 pub mod mul;
 pub mod rms_norm;
+pub mod rope;
 pub mod sigmoid;
 pub mod silu;
 

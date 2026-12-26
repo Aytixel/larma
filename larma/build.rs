@@ -16,6 +16,8 @@ pub fn main() -> anyhow::Result<()> {
     let mut builder = install
         .to_spirv_builder(crate_path, target)
         .capability(Capability::Float16)
+        .capability(Capability::Int8)
+        .capability(Capability::Int16)
         .capability(Capability::GroupNonUniform)
         .capability(Capability::GroupNonUniformShuffle)
         .capability(Capability::GroupNonUniformArithmetic)
