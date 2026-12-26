@@ -24,7 +24,7 @@ pub struct BuildOptions {
 /// caller's perspective; the only required primitive is a single-token
 /// forward pass.
 pub trait Model {
-    fn cfg(&self) -> &Config;
+    fn config(&self) -> &Config;
 
     /// Run one forward pass for the token at absolute position `pos`, appending
     /// its KV state to the cache. Returns the vocabulary logits.

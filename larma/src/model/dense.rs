@@ -8,6 +8,11 @@ use crate::model::{
 };
 use crate::vulkan::{Buffer, Device};
 
+/// LM-head projection chunk size (rows of vocab). The `vocab × hidden` f16
+/// dequant of the output head is ~2GB for large vocabularies; chunking avoids
+/// ever materializing it.
+const OUT_HEAD_CHUNK: usize = 4096;
+
 /// A quantized weight held as compact raw bytes (u32 words) plus its GGML
 /// type kind. Dequantized into a shared scratch only when a GEMM needs it,
 /// keeping resident VRAM low.
@@ -47,7 +52,7 @@ impl ModelBuilder for DenseTransformerBuilder {
 
 struct DenseTransformer<'a> {
     device: &'a Device,
-    cfg: Config,
+    config: Config,
 
     attn_norm: Vec<Buffer<f16>>,
     attn_q: Vec<RawW>,
@@ -72,6 +77,18 @@ struct DenseTransformer<'a> {
     /// Reusable workspace buffers (one token at a time).
     x: Buffer<f16>,
     norm: Buffer<f16>,
+    q: Buffer<f16>,
+    k: Buffer<f16>,
+    v: Buffer<f16>,
+    attn_out: Buffer<f16>,
+    o: Buffer<f16>,
+    gate: Buffer<f16>,
+    up: Buffer<f16>,
+    down: Buffer<f16>,
+    logits: Buffer<f16>,
+    /// Shared dequant scratch, sized to the largest in-layer weight (not the
+    /// LM head, which is dequantized in chunks).
+    scratch: Buffer<f16>,
 }
 
 impl<'a> DenseTransformer<'a> {
@@ -82,25 +99,22 @@ impl<'a> DenseTransformer<'a> {
         options: &BuildOptions,
     ) -> Result<Self> {
         let meta = model.metadata();
-        let mut cfg = Config::from_metadata(meta)?;
+        let mut config = Config::from_metadata(meta)?;
 
         let tok_embd =
             find_tensor(model, "token_embd.weight").context("tensor token_embd.weight missing")?;
         ensure!(tok_embd.shape.len() == 2, "token_embd.weight must be 2D");
-        cfg.hidden = tok_embd.shape[0] as usize;
-        cfg.vocab = tok_embd.shape[1] as usize;
-        cfg.kv_cap = options.kv_cap.unwrap_or(cfg.n_ctx.min(16384));
+        config.hidden = tok_embd.shape[0] as usize;
+        config.vocab = tok_embd.shape[1] as usize;
+        config.kv_cap = options.kv_cap.unwrap_or(config.n_ctx.min(16384));
 
-        let khd = cfg.n_head_kv * cfg.head_dim;
-        let n_hhd = cfg.n_head * cfg.head_dim;
+        let khd = config.n_head_kv * config.head_dim;
+        let n_hhd = config.n_head * config.head_dim;
 
-        let mut max_elems = 0usize;
-        let mut load_linear = |name: &str, out: usize, inc: usize| -> Result<RawW> {
+        let load_linear = |name: &str, _out: usize, _inc: usize| -> Result<RawW> {
             let t = find_tensor(model, name).with_context(|| format!("tensor {name} missing"))?;
             let raw = read_tensor_raw(path, model, t)?;
-            let ne = out * inc;
-            max_elems = max_elems.max(ne);
-            let buf = device.create_buffer_from_bytes(&raw)?;
+            let buf = device.upload_to_gpu::<u32>(&raw)?;
             Ok(RawW { buf, kind: t.kind })
         };
 
@@ -108,86 +122,93 @@ impl<'a> DenseTransformer<'a> {
             let t = find_tensor(model, name).with_context(|| format!("tensor {name} missing"))?;
             let len = t.shape.iter().product::<u64>() as usize;
             let raw = read_tensor_raw(path, model, t)?;
-            let buf = device.create_buffer_from_bytes(&raw)?;
-            device.dequant(&buf, t.kind, len as u32, 1)
+            let buf = device.upload_to_gpu::<u32>(&raw)?;
+            let mut out = device.create_device_buffer(len)?;
+            device.dequant_into(&buf, t.kind, len as u32, 1, &mut out)?;
+            Ok(out)
         };
 
-        let mut attn_norm = Vec::with_capacity(cfg.n_layer);
-        let mut attn_q = Vec::with_capacity(cfg.n_layer);
-        let mut attn_k = Vec::with_capacity(cfg.n_layer);
-        let mut attn_v = Vec::with_capacity(cfg.n_layer);
-        let mut attn_o = Vec::with_capacity(cfg.n_layer);
-        let mut ffn_norm = Vec::with_capacity(cfg.n_layer);
-        let mut ffn_gate = Vec::with_capacity(cfg.n_layer);
-        let mut ffn_up = Vec::with_capacity(cfg.n_layer);
-        let mut ffn_down = Vec::with_capacity(cfg.n_layer);
-        let mut kv_k = Vec::with_capacity(cfg.n_layer);
-        let mut kv_v = Vec::with_capacity(cfg.n_layer);
+        let mut attn_norm = Vec::with_capacity(config.n_layer);
+        let mut attn_q = Vec::with_capacity(config.n_layer);
+        let mut attn_k = Vec::with_capacity(config.n_layer);
+        let mut attn_v = Vec::with_capacity(config.n_layer);
+        let mut attn_o = Vec::with_capacity(config.n_layer);
+        let mut ffn_norm = Vec::with_capacity(config.n_layer);
+        let mut ffn_gate = Vec::with_capacity(config.n_layer);
+        let mut ffn_up = Vec::with_capacity(config.n_layer);
+        let mut ffn_down = Vec::with_capacity(config.n_layer);
+        let mut kv_k = Vec::with_capacity(config.n_layer);
+        let mut kv_v = Vec::with_capacity(config.n_layer);
 
-        for l in 0..cfg.n_layer {
+        for l in 0..config.n_layer {
             attn_norm.push(load_norm(&format!("blk.{l}.attn_norm.weight"))?);
             attn_q.push(load_linear(
                 &format!("blk.{l}.attn_q.weight"),
                 n_hhd,
-                cfg.hidden,
+                config.hidden,
             )?);
             attn_k.push(load_linear(
                 &format!("blk.{l}.attn_k.weight"),
                 khd,
-                cfg.hidden,
+                config.hidden,
             )?);
             attn_v.push(load_linear(
                 &format!("blk.{l}.attn_v.weight"),
                 khd,
-                cfg.hidden,
+                config.hidden,
             )?);
             attn_o.push(load_linear(
                 &format!("blk.{l}.attn_output.weight"),
-                cfg.hidden,
+                config.hidden,
                 n_hhd,
             )?);
 
             ffn_norm.push(load_norm(&format!("blk.{l}.ffn_norm.weight"))?);
             ffn_gate.push(load_linear(
                 &format!("blk.{l}.ffn_gate.weight"),
-                cfg.intermediate,
-                cfg.hidden,
+                config.intermediate,
+                config.hidden,
             )?);
             ffn_up.push(load_linear(
                 &format!("blk.{l}.ffn_up.weight"),
-                cfg.intermediate,
-                cfg.hidden,
+                config.intermediate,
+                config.hidden,
             )?);
             ffn_down.push(load_linear(
                 &format!("blk.{l}.ffn_down.weight"),
-                cfg.hidden,
-                cfg.intermediate,
+                config.hidden,
+                config.intermediate,
             )?);
 
-            kv_k.push(device.create_buffer(cfg.kv_cap * khd)?);
-            kv_v.push(device.create_buffer(cfg.kv_cap * khd)?);
+            kv_k.push(device.create_buffer(config.kv_cap * khd)?);
+            kv_v.push(device.create_buffer(config.kv_cap * khd)?);
         }
 
         // Input embeddings (eager f16; needed every token for the gather).
         let emb_raw = read_tensor_raw(path, model, tok_embd)?;
         let emb_buf = {
-            let buf = device.create_buffer_from_bytes(&emb_raw)?;
-            device.dequant(&buf, tok_embd.kind, cfg.vocab as u32, cfg.hidden as u32)?
+            let buf = device.upload_to_gpu::<u32>(&emb_raw)?;
+            let numel = config.vocab * config.hidden;
+            let mut out = device.create_device_buffer(numel)?;
+            device.dequant_into(
+                &buf,
+                tok_embd.kind,
+                config.vocab as u32,
+                config.hidden as u32,
+                &mut out,
+            )?;
+            out
         };
-        let embeddings = emb_buf.as_slice().to_vec();
+        let embeddings = device.download(&emb_buf)?;
 
         // LM head (may be tied to the embeddings).
         let output_head = if let Some(t) = find_tensor(model, "output.weight") {
             let raw = read_tensor_raw(path, model, t)?;
-            let ne = cfg.vocab * cfg.hidden;
-            max_elems = max_elems.max(ne);
-            let buf = device.create_buffer_from_bytes(&raw)?;
+            let buf = device.upload_to_gpu::<u32>(&raw)?;
             RawW { buf, kind: t.kind }
         } else {
             let raw = read_tensor_raw(path, model, tok_embd)?;
-            let ne = cfg.vocab * cfg.hidden;
-            max_elems = max_elems.max(ne);
-            let buf = device.create_buffer_from_bytes(&raw)?;
+            let buf = device.upload_to_gpu::<u32>(&raw)?;
             RawW {
                 buf,
                 kind: tok_embd.kind,
@@ -195,11 +216,25 @@ impl<'a> DenseTransformer<'a> {
         };
         let output_norm = load_norm("output_norm.weight")?;
 
-        let hidden = cfg.hidden;
+        let hidden = config.hidden;
+        let interm = config.intermediate;
+        let vocab = config.vocab;
+        // Largest in-layer weight (Q/K/V/O/FFN) in f16 elements. The LM head
+        // is excluded and handled in chunks.
+        let max_weight = [
+            n_hhd * hidden,
+            khd * hidden,
+            hidden * n_hhd,
+            interm * hidden,
+            hidden * interm,
+        ]
+        .into_iter()
+        .max()
+        .unwrap();
 
         Ok(Self {
             device,
-            cfg,
+            config,
             attn_norm,
             attn_q,
             attn_k,
@@ -214,195 +249,237 @@ impl<'a> DenseTransformer<'a> {
             output_norm,
             output_head,
             embeddings,
-            x: device.create_buffer(hidden)?,
-            norm: device.create_buffer(hidden)?,
+            x: device.create_device_buffer(hidden)?,
+            norm: device.create_device_buffer(hidden)?,
+            q: device.create_device_buffer(n_hhd)?,
+            k: device.create_device_buffer(khd)?,
+            v: device.create_device_buffer(khd)?,
+            attn_out: device.create_device_buffer(n_hhd)?,
+            o: device.create_device_buffer(hidden)?,
+            gate: device.create_device_buffer(interm)?,
+            up: device.create_device_buffer(interm)?,
+            down: device.create_device_buffer(hidden)?,
+            logits: device.create_device_buffer(vocab)?,
+            scratch: device.create_device_buffer(max_weight)?,
         })
     }
 }
 
 impl<'a> Model for DenseTransformer<'a> {
-    fn cfg(&self) -> &Config {
-        &self.cfg
+    fn config(&self) -> &Config {
+        &self.config
     }
 
     fn forward_token(&mut self, token: u32, pos: u32) -> Result<Vec<f16>> {
-        let cfg = self.cfg.clone();
+        let config = self.config.clone();
         ensure!(
-            (pos as usize) < cfg.kv_cap,
+            (pos as usize) < config.kv_cap,
             "position {pos} exceeds KV cache capacity {}",
-            cfg.kv_cap
+            config.kv_cap
         );
 
         // --- Embed ---
-        let start = token as usize * cfg.hidden;
-        self.x
-            .as_slice_mut()
-            .copy_from_slice(&self.embeddings[start..start + cfg.hidden]);
+        let start = token as usize * config.hidden;
+        self.device
+            .write_buffer(&mut self.x, &self.embeddings[start..start + config.hidden])?;
 
-        let n_hhd = cfg.n_head * cfg.head_dim;
-        let khd = cfg.n_head_kv * cfg.head_dim;
-        // Shared scratch for lazy weight dequantization (one weight at a time).
-        let mut scratch = self.device.create_buffer(cfg.vocab * cfg.hidden)?;
+        let n_hhd = config.n_head * config.head_dim;
+        let khd = config.n_head_kv * config.head_dim;
+        // Reuse the persistent dequant scratch (largest in-layer weight).
+        let mut scratch = &mut self.scratch;
 
-        for l in 0..cfg.n_layer {
+        for l in 0..config.n_layer {
             // --- Attention path ---
-            self.norm.as_slice_mut().copy_from_slice(self.x.as_slice());
-            self.device.rms_norm(&mut self.norm, cfg.eps)?;
+            self.device.copy_into(&self.x, &mut self.norm)?;
+            self.device.rms_norm(&mut self.norm, config.eps)?;
 
             self.device.dequant_into(
                 &self.attn_q[l].buf,
                 self.attn_q[l].kind,
                 n_hhd as u32,
-                cfg.hidden as u32,
+                config.hidden as u32,
                 &mut scratch,
             )?;
             let wq = &scratch;
-            let mut q = self
-                .device
-                .matmul_gemv(wq, &self.norm, n_hhd as u32, cfg.hidden as u32)?;
+            self.device.matmul_gemv_into(
+                wq,
+                &self.norm,
+                n_hhd as u32,
+                config.hidden as u32,
+                &mut self.q,
+            )?;
             self.device.dequant_into(
                 &self.attn_k[l].buf,
                 self.attn_k[l].kind,
                 khd as u32,
-                cfg.hidden as u32,
+                config.hidden as u32,
                 &mut scratch,
             )?;
             let wk = &scratch;
-            let mut k = self
-                .device
-                .matmul_gemv(wk, &self.norm, khd as u32, cfg.hidden as u32)?;
+            self.device.matmul_gemv_into(
+                wk,
+                &self.norm,
+                khd as u32,
+                config.hidden as u32,
+                &mut self.k,
+            )?;
             self.device.dequant_into(
                 &self.attn_v[l].buf,
                 self.attn_v[l].kind,
                 khd as u32,
-                cfg.hidden as u32,
+                config.hidden as u32,
                 &mut scratch,
             )?;
             let wv = &scratch;
-            let v = self
-                .device
-                .matmul_gemv(wv, &self.norm, khd as u32, cfg.hidden as u32)?;
+            self.device.matmul_gemv_into(
+                wv,
+                &self.norm,
+                khd as u32,
+                config.hidden as u32,
+                &mut self.v,
+            )?;
 
             self.device.rope(
-                &mut q,
+                &mut self.q,
                 &rope_kernel::Params {
                     pos,
-                    n_heads: cfg.n_head as u32,
-                    head_dim: cfg.head_dim as u32,
-                    freq_base: cfg.freq_base,
+                    n_heads: config.n_head as u32,
+                    head_dim: config.head_dim as u32,
+                    freq_base: config.freq_base,
                 },
             )?;
             self.device.rope(
-                &mut k,
+                &mut self.k,
                 &rope_kernel::Params {
                     pos,
-                    n_heads: cfg.n_head_kv as u32,
-                    head_dim: cfg.head_dim as u32,
-                    freq_base: cfg.freq_base,
+                    n_heads: config.n_head_kv as u32,
+                    head_dim: config.head_dim as u32,
+                    freq_base: config.freq_base,
                 },
             )?;
 
             // Append this token's K/V to the layer's cache.
             {
                 let base = pos as usize * khd;
-                self.kv_k[l].as_slice_mut()[base..base + khd].copy_from_slice(k.as_slice());
-                self.kv_v[l].as_slice_mut()[base..base + khd].copy_from_slice(v.as_slice());
+                self.device
+                    .copy_f16_region(&self.k, 0, &mut self.kv_k[l], base, khd)?;
+                self.device
+                    .copy_f16_region(&self.v, 0, &mut self.kv_v[l], base, khd)?;
             }
 
-            let mut attn_out = self.device.create_buffer(n_hhd)?;
             self.device.attention(
-                &q,
+                &self.q,
                 &self.kv_k[l],
                 &self.kv_v[l],
-                &mut attn_out,
+                &mut self.attn_out,
                 &attn_kernel::Params {
                     t: pos,
-                    n_head: cfg.n_head as u32,
-                    n_head_kv: cfg.n_head_kv as u32,
-                    head_dim: cfg.head_dim as u32,
-                    scale: 1.0 / (cfg.head_dim as f32).sqrt(),
+                    n_head: config.n_head as u32,
+                    n_head_kv: config.n_head_kv as u32,
+                    head_dim: config.head_dim as u32,
+                    scale: 1.0 / (config.head_dim as f32).sqrt(),
                 },
             )?;
 
             self.device.dequant_into(
                 &self.attn_o[l].buf,
                 self.attn_o[l].kind,
-                cfg.hidden as u32,
+                config.hidden as u32,
                 n_hhd as u32,
                 &mut scratch,
             )?;
             let wo = &scratch;
-            let o = self
-                .device
-                .matmul_gemv(wo, &attn_out, cfg.hidden as u32, n_hhd as u32)?;
-            self.device.add(&mut self.x, &o)?;
+            self.device.matmul_gemv_into(
+                wo,
+                &self.attn_out,
+                config.hidden as u32,
+                n_hhd as u32,
+                &mut self.o,
+            )?;
+            self.device.add(&mut self.x, &self.o)?;
 
             // --- FFN path (SwiGLU) ---
-            self.norm.as_slice_mut().copy_from_slice(self.x.as_slice());
-            self.device.rms_norm(&mut self.norm, cfg.eps)?;
+            self.device.copy_into(&self.x, &mut self.norm)?;
+            self.device.rms_norm(&mut self.norm, config.eps)?;
 
             self.device.dequant_into(
                 &self.ffn_gate[l].buf,
                 self.ffn_gate[l].kind,
-                cfg.intermediate as u32,
-                cfg.hidden as u32,
+                config.intermediate as u32,
+                config.hidden as u32,
                 &mut scratch,
             )?;
             let wg = &scratch;
-            let mut gate = self.device.matmul_gemv(
+            self.device.matmul_gemv_into(
                 wg,
                 &self.norm,
-                cfg.intermediate as u32,
-                cfg.hidden as u32,
+                config.intermediate as u32,
+                config.hidden as u32,
+                &mut self.gate,
             )?;
             self.device.dequant_into(
                 &self.ffn_up[l].buf,
                 self.ffn_up[l].kind,
-                cfg.intermediate as u32,
-                cfg.hidden as u32,
+                config.intermediate as u32,
+                config.hidden as u32,
                 &mut scratch,
             )?;
             let wu = &scratch;
-            let mut up = self.device.matmul_gemv(
+            self.device.matmul_gemv_into(
                 wu,
                 &self.norm,
-                cfg.intermediate as u32,
-                cfg.hidden as u32,
+                config.intermediate as u32,
+                config.hidden as u32,
+                &mut self.up,
             )?;
 
-            self.device.silu(&mut gate)?;
-            self.device.mul(&mut up, &gate)?;
+            self.device.silu(&mut self.gate)?;
+            self.device.mul(&mut self.up, &self.gate)?;
 
             self.device.dequant_into(
                 &self.ffn_down[l].buf,
                 self.ffn_down[l].kind,
-                cfg.hidden as u32,
-                cfg.intermediate as u32,
+                config.hidden as u32,
+                config.intermediate as u32,
                 &mut scratch,
             )?;
             let wd = &scratch;
-            let down =
-                self.device
-                    .matmul_gemv(wd, &up, cfg.hidden as u32, cfg.intermediate as u32)?;
-            self.device.add(&mut self.x, &down)?;
+            self.device.matmul_gemv_into(
+                wd,
+                &self.up,
+                config.hidden as u32,
+                config.intermediate as u32,
+                &mut self.down,
+            )?;
+            self.device.add(&mut self.x, &self.down)?;
         }
 
         // --- Final norm + LM head ---
-        self.norm.as_slice_mut().copy_from_slice(self.x.as_slice());
-        self.device.rms_norm(&mut self.norm, cfg.eps)?;
+        self.device.copy_into(&self.x, &mut self.norm)?;
+        self.device.rms_norm(&mut self.norm, config.eps)?;
 
-        self.device.dequant_into(
-            &self.output_head.buf,
-            self.output_head.kind,
-            cfg.vocab as u32,
-            cfg.hidden as u32,
-            &mut scratch,
-        )?;
-        let wo_head = &scratch;
-        let logits =
+        // Chunked LM head: dequant + GEMV a block of vocab rows at a time into
+        // the shared scratch, so the full `vocab × hidden` f16 dequant (~2GB)
+        // is never materialized.
+        let mut logits = Vec::with_capacity(config.vocab);
+        let hidden = config.hidden as u32;
+        let vocab = config.vocab as u32;
+        let mut start = 0u32;
+        while start < vocab {
+            let rows = (vocab - start).min(OUT_HEAD_CHUNK as u32);
+            self.device.dequant_into(
+                &self.output_head.buf,
+                self.output_head.kind,
+                rows,
+                hidden,
+                scratch,
+            )?;
             self.device
-                .matmul_gemv(wo_head, &self.norm, cfg.vocab as u32, cfg.hidden as u32)?;
-
-        Ok(logits.as_slice().to_vec())
+                .matmul_gemv_into(scratch, &self.norm, rows, hidden, &mut self.logits)?;
+            let chunk = self.device.download(&self.logits)?;
+            logits.extend_from_slice(&chunk[..rows as usize]);
+            start += rows;
+        }
+        Ok(logits)
     }
 }

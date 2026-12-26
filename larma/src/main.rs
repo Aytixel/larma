@@ -90,12 +90,12 @@ pub fn main() -> anyhow::Result<()> {
         &gguf_model,
         &BuildOptions::default(),
     )?;
-    log::info!("config: {:?}", model.cfg());
+    log::info!("config: {:?}", model.config());
 
     let prompt_tokens = tokenizer.encode(&prompt, false)?;
     log::info!("prompt: {prompt:?} -> {} tokens", prompt_tokens.len());
 
-    let kv_cap = model.cfg().kv_cap;
+    let kv_cap = model.config().kv_cap;
     anyhow::ensure!(
         prompt_tokens.len() <= kv_cap,
         "prompt length {} exceeds KV capacity {kv_cap}",

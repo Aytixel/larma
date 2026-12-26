@@ -136,7 +136,7 @@ pub fn argmax_select(
 
     if subgroup_id == 0 && subgroup_local_id < num_subgroups {
         let (_, best_index) = subgroup_f_argmax(
-            subgroup_size,
+            num_subgroups,
             shared_values[subgroup_local_id as usize],
             shared_indexes[subgroup_local_id as usize],
         );

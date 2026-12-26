@@ -1,7 +1,5 @@
 use bytemuck::{Pod, Zeroable};
 use glam::UVec3;
-#[cfg(target_arch = "spirv")]
-use spirv_std::num_traits::real::Real;
 use spirv_std::spirv;
 
 /// Raw tensor bytes are uploaded as `u32` words; the dequant kernel reads the
