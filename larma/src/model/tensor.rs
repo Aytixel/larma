@@ -22,17 +22,3 @@ pub fn read_tensor_raw(path: &str, model: &GGUFModel, tensor: &Tensor) -> Result
 pub fn find_tensor<'a>(model: &'a GGUFModel, name: &str) -> Option<&'a Tensor> {
     model.tensors().iter().find(|t| t.name == name)
 }
-
-/// Pack raw bytes into `u32` words (little-endian, zero-padded) for upload
-/// to a GPU buffer that the dequant kernel consumes.
-pub fn words_from_bytes(bytes: &[u8]) -> Vec<u32> {
-    let mut words = Vec::with_capacity(bytes.len().div_ceil(4));
-    for chunk in bytes.chunks(4) {
-        let mut w = 0u32;
-        for (i, b) in chunk.iter().enumerate() {
-            w |= (*b as u32) << (i * 8);
-        }
-        words.push(w);
-    }
-    words
-}

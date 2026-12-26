@@ -18,6 +18,15 @@ pub struct Params {
     pub in_cols: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct GatherParams {
+    pub token: u32,
+    pub hidden: u32,
+    pub vocab: u32,
+    pub kind: u32,
+}
+
 const QK_K: usize = 256;
 const SCALE_SIZE: usize = 12;
 const B_Q2K: usize = 84;
@@ -207,27 +216,11 @@ fn block_q8_k(buf: &[u32], bo: usize, y: &mut [f32; QK_K]) {
     }
 }
 
-#[spirv(compute(threads(256)))]
-pub fn dequant(
-    #[spirv(global_invocation_id)] global_id: UVec3,
-
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] raw: &[u32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] out: &mut [f16],
-    #[spirv(push_constant)] params: &Params,
-) {
-    let id = global_id.x as usize;
-    let numel = params.out_rows as usize * params.in_cols as usize;
-    if id >= numel {
-        return;
-    }
-
-    let r = id / params.in_cols as usize;
-    let c = id % params.in_cols as usize;
-    // stored order is column-major ne[0]=in, ne[1]=out
-    let flat = c * params.out_rows as usize + r;
-
+/// Dequantize the element at flat (column-major) index `flat`.
+#[inline(always)]
+fn decode_elem(raw: &[u32], kind: u32, flat: usize) -> f32 {
     let mut y = [0.0f32; QK_K];
-    let val: f32 = match params.kind {
+    match kind {
         0 => rd_f32(raw, flat * 4),
         1 => rd_f16(raw, flat * 2),
         30 => {
@@ -272,7 +265,46 @@ pub fn dequant(
             y[flat % QK_K]
         }
         _ => 0.0,
-    };
+    }
+}
 
-    out[id] = val as f16;
+#[spirv(compute(threads(256)))]
+pub fn dequant(
+    #[spirv(global_invocation_id)] global_id: UVec3,
+
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] raw: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] out: &mut [f16],
+    #[spirv(push_constant)] params: &Params,
+) {
+    let id = global_id.x as usize;
+    let numel = params.out_rows as usize * params.in_cols as usize;
+    if id >= numel {
+        return;
+    }
+
+    let r = id / params.in_cols as usize;
+    let c = id % params.in_cols as usize;
+    // stored order is column-major ne[0]=in, ne[1]=out
+    let flat = c * params.out_rows as usize + r;
+
+    out[id] = decode_elem(raw, params.kind, flat) as f16;
+}
+
+/// Gather and dequantize a single embedding row `[hidden]` (row-major
+/// `[vocab, hidden]`) from raw `u32` bytes. Keeps the embedding table as
+/// compact quantized data instead of resident f16.
+#[spirv(compute(threads(256)))]
+pub fn gather_embed_dequant(
+    #[spirv(global_invocation_id)] global_id: UVec3,
+
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] raw: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] out: &mut [f16],
+    #[spirv(push_constant)] params: &GatherParams,
+) {
+    let c = global_id.x as usize;
+    if c < params.hidden as usize {
+        // row-major [vocab, hidden] -> column-major flat index
+        let flat = c * params.vocab as usize + params.token as usize;
+        out[c] = decode_elem(raw, params.kind, flat) as f16;
+    }
 }

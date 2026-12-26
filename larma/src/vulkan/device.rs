@@ -1,10 +1,13 @@
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     ffi::{CStr, CString},
     time::Instant,
 };
 
 use anyhow::{Context, ensure};
 use ash::vk;
+use ash::vk::Handle;
 use larma_shaders::{argmax, attention, dequant, gather, matmul_gemm, matmul_gemv, rms_norm, rope};
 
 use crate::{
@@ -28,6 +31,7 @@ pub struct Device {
     command_pool: CommandPool,
     fence: Fence,
     shader_module: vk::ShaderModule,
+    pipeline_cache: RefCell<HashMap<(u64, String), vk::Pipeline>>,
 }
 
 impl Device {
@@ -130,6 +134,7 @@ impl Device {
             command_pool,
             fence,
             shader_module,
+            pipeline_cache: RefCell::new(HashMap::new()),
         })
     }
 
@@ -138,6 +143,23 @@ impl Device {
         layout: &impl MemoryLayout,
         functions: [&CStr; N],
     ) -> anyhow::Result<[vk::Pipeline; N]> {
+        let keys: Vec<(u64, String)> = functions
+            .iter()
+            .map(|f| (layout.handle().as_raw(), f.to_string_lossy().into_owned()))
+            .collect();
+
+        {
+            let cache = self.pipeline_cache.borrow();
+            if keys.iter().all(|k| cache.contains_key(k)) {
+                return Ok(keys
+                    .iter()
+                    .map(|k| cache[k])
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .unwrap());
+            }
+        }
+
         let pipelines_create_info: Vec<vk::ComputePipelineCreateInfo> = functions
             .into_iter()
             .map(|function| {
@@ -158,13 +180,17 @@ impl Device {
                 None,
             )
         };
+        let pipelines: Vec<vk::Pipeline> = pipelines.map_err(|(_, result)| result)?;
+        let pipelines: [vk::Pipeline; N] = pipelines.try_into().map_err(|_| {
+            anyhow::anyhow!("the number of compute pipelines is not matching what is expected")
+        })?;
 
-        Ok(pipelines
-            .map_err(|(_, result)| result)?
-            .try_into()
-            .map_err(|_| {
-                anyhow::anyhow!("the number of compute pipelines is not matching what is expected")
-            })?)
+        let mut cache = self.pipeline_cache.borrow_mut();
+        for (key, pipeline) in keys.into_iter().zip(pipelines.iter()) {
+            cache.insert(key, *pipeline);
+        }
+
+        Ok(pipelines)
     }
 
     fn create_gpu_buffer<T>(&self, len: usize) -> anyhow::Result<GpuBuffer<T>> {
@@ -181,6 +207,15 @@ impl Device {
         buffer.as_slice_mut().clone_from_slice(slice);
 
         Ok(buffer)
+    }
+
+    /// Allocate a host-visible `u32` buffer and fill it by byte-copying `bytes`
+    /// (little-endian `u32` words consumed by the dequant kernels), zero-padding
+    /// the final partial word. Skips building an intermediate `Vec<u32>`.
+    pub fn create_buffer_from_bytes(&self, bytes: &[u8]) -> anyhow::Result<Buffer<u32>> {
+        let mut buf = self.create_buffer(bytes.len().div_ceil(4))?;
+        buf.write_bytes(bytes);
+        Ok(buf)
     }
 
     fn x_inplace_operation(&self, kernel_name: &str, x: &mut Buffer<f16>) -> anyhow::Result<()> {
@@ -359,6 +394,37 @@ impl Device {
         Ok(out)
     }
 
+    /// Gather and dequantize one token's embedding row from raw `u32` bytes.
+    pub fn gather_embed_dequant(
+        &self,
+        raw: &Buffer<u32>,
+        kind: u32,
+        token: u32,
+        hidden: u32,
+        vocab: u32,
+    ) -> anyhow::Result<Buffer<f16>> {
+        let mut out = self.create_buffer(hidden as usize)?;
+        let params = dequant::GatherParams {
+            token,
+            hidden,
+            vocab,
+            kind,
+        };
+        let [pipeline] = self.create_compute_pipelines(
+            &self.layouts.gather_dequant,
+            [c"dequant::gather_embed_dequant"],
+        )?;
+        let groups = hidden.div_ceil(256);
+        let mut command_buffer = self.command_pool.buffer()?;
+        self.layouts
+            .gather_dequant
+            .bind(&mut command_buffer, raw, &mut out, &params);
+        command_buffer.dispatch(pipeline, groups, 1, 1)?;
+        command_buffer.submit(self.queue, &self.fence)?;
+        self.fence.wait()?;
+        Ok(out)
+    }
+
     /// Dequantize raw tensor bytes (as u32 words) into the preallocated `dst`
     /// `f16` buffer laid out row-major `[out_rows, in_cols]`. `dst` must have
     /// at least `out_rows * in_cols` elements (it may be larger and is
@@ -530,6 +596,17 @@ impl Device {
     }
 }
 
+impl Drop for Device {
+    fn drop(&mut self) {
+        unsafe {
+            for &pipeline in self.pipeline_cache.borrow().values() {
+                self.device.destroy_pipeline(pipeline, None);
+            }
+            self.device.destroy_shader_module(self.shader_module, None);
+        }
+    }
+}
+
 struct Layouts {
     device: ash::Device,
     descriptor_pool: vk::DescriptorPool,
@@ -543,6 +620,7 @@ struct Layouts {
     attention: AttentionLayout,
     dequant: DequantLayout,
     gather: GatherLayout,
+    gather_dequant: GatherDequantLayout,
 }
 
 impl Layouts {
@@ -560,7 +638,8 @@ impl Layouts {
                             + RopeLayout::set_count()
                             + AttentionLayout::set_count()
                             + DequantLayout::set_count()
-                            + GatherLayout::set_count(),
+                            + GatherLayout::set_count()
+                            + GatherDequantLayout::set_count(),
                     )
                     .pool_sizes(&[vk::DescriptorPoolSize {
                         ty: vk::DescriptorType::STORAGE_BUFFER,
@@ -573,7 +652,8 @@ impl Layouts {
                             + RopeLayout::binding_count()
                             + AttentionLayout::binding_count()
                             + DequantLayout::binding_count()
-                            + GatherLayout::binding_count(),
+                            + GatherLayout::binding_count()
+                            + GatherDequantLayout::binding_count(),
                     }]),
                 None,
             )
@@ -593,6 +673,7 @@ impl Layouts {
             attention: AttentionLayout::new(device, descriptor_pool)?,
             dequant: DequantLayout::new(device, descriptor_pool)?,
             gather: GatherLayout::new(device, descriptor_pool)?,
+            gather_dequant: GatherDequantLayout::new(device, descriptor_pool)?,
         })
     }
 }
@@ -690,5 +771,14 @@ layout! {
     },
     set = [
         [emb, out]
+    ]
+}
+layout! {
+    struct GatherDequantLayout<const params: dequant::GatherParams> {
+        raw: &'a Buffer<u32>,
+        out: &'a mut Buffer<f16>
+    },
+    set = [
+        [raw, out]
     ]
 }

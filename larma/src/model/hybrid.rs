@@ -15,8 +15,8 @@ use larma_shaders::attention as attn_kernel;
 use serde_json::Value;
 
 use crate::model::{
-    BuildOptions, Config, Model, ModelBuilder, dequant,
-    tensor::{find_tensor, read_tensor_raw, words_from_bytes},
+    BuildOptions, Config, Model, ModelBuilder,
+    tensor::{find_tensor, read_tensor_raw},
 };
 use crate::vulkan::{Buffer, Device};
 
@@ -237,7 +237,8 @@ struct HybridTransformer<'a> {
 
     output_norm: Vec<f32>,
     output_head: RawW,
-    emb_buf: Buffer<f16>,
+    emb_raw: Buffer<u32>,
+    emb_kind: u32,
 }
 
 impl<'a> HybridTransformer<'a> {
@@ -282,27 +283,39 @@ impl<'a> HybridTransformer<'a> {
         let load_linear = |name: &str, out: usize, inc: usize| -> Result<RawW> {
             let t = find_tensor(model, name).with_context(|| format!("tensor {name} missing"))?;
             let raw = read_tensor_raw(path, model, t)?;
-            let buf = device.create_buffer_from(&words_from_bytes(&raw))?;
+            let buf = device.create_buffer_from_bytes(&raw)?;
             Ok(RawW { buf, kind: t.kind })
         };
         let load_f32 = |name: &str| -> Result<Vec<f32>> {
             let t = find_tensor(model, name).with_context(|| format!("tensor {name} missing"))?;
-            let len = t.shape.iter().product::<u64>() as usize;
             let raw = read_tensor_raw(path, model, t)?;
-            let flat = dequant::dequant_to_f16(t.kind, &raw, len)?;
-            Ok(flat.iter().map(|&v| v as f32).collect())
+            // Fast path: F32 (kind 0) weights are already stored host-side, so
+            // there is no need to round-trip them through the GPU (upload +
+            // dequant + download) just to land back on the host.
+            if t.kind == 0 {
+                let mut out = Vec::with_capacity(raw.len() / 4);
+                for chunk in raw.chunks_exact(4) {
+                    out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+                return Ok(out);
+            }
+            let len = t.shape.iter().product::<u64>() as usize;
+            let buf = device.create_buffer_from_bytes(&raw)?;
+            let f16v = device.dequant(&buf, t.kind, len as u32, 1)?;
+            Ok(f16v.as_slice().iter().map(|&v| v as f32).collect())
         };
-        // conv1d weight: [d_conv, conv_channels] row-major (the linear loader
-        // transposes, which is wrong for the conv kernel)
+        // conv1d weight: [d_conv, conv_channels] row-major. The GPU dequant
+        // produces [channels, d_conv]; transpose here.
         let load_conv = |name: &str, d_conv: usize, channels: usize| -> Result<Buffer<f16>> {
             let t = find_tensor(model, name).with_context(|| format!("tensor {name} missing"))?;
-            let len = t.shape.iter().product::<u64>() as usize;
             let raw = read_tensor_raw(path, model, t)?;
-            let flat = dequant::dequant_to_f16(t.kind, &raw, len)?;
+            let buf = device.create_buffer_from_bytes(&raw)?;
+            let f16v = device.dequant(&buf, t.kind, channels as u32, d_conv as u32)?;
+            let sl = f16v.as_slice();
             let mut w = vec![0.0f16; d_conv * channels];
             for c in 0..channels {
                 for j in 0..d_conv {
-                    w[j * channels + c] = flat[c * d_conv + j];
+                    w[j * channels + c] = sl[c * d_conv + j];
                 }
             }
             device.create_buffer_from(&w)
@@ -442,18 +455,18 @@ impl<'a> HybridTransformer<'a> {
             }
         }
 
-        let emb_raw = read_tensor_raw(path, model, tok_embd)?;
-        let emb_buf = {
-            let buf = device.create_buffer_from(&words_from_bytes(&emb_raw))?;
-            device.dequant(&buf, tok_embd.kind, cfg.vocab as u32, cfg.hidden as u32)?
+        let emb_raw = {
+            let raw = read_tensor_raw(path, model, tok_embd)?;
+            device.create_buffer_from_bytes(&raw)?
         };
+        let emb_kind = tok_embd.kind;
         let output_head = if let Some(t) = find_tensor(model, "output.weight") {
             let raw = read_tensor_raw(path, model, t)?;
-            let buf = device.create_buffer_from(&words_from_bytes(&raw))?;
+            let buf = device.create_buffer_from_bytes(&raw)?;
             RawW { buf, kind: t.kind }
         } else {
             let raw = read_tensor_raw(path, model, tok_embd)?;
-            let buf = device.create_buffer_from(&words_from_bytes(&raw))?;
+            let buf = device.create_buffer_from_bytes(&raw)?;
             RawW {
                 buf,
                 kind: tok_embd.kind,
@@ -505,7 +518,8 @@ impl<'a> HybridTransformer<'a> {
             ssm_state,
             output_norm,
             output_head,
-            emb_buf,
+            emb_raw,
+            emb_kind,
         })
     }
 
@@ -806,9 +820,13 @@ impl<'a> Model for HybridTransformer<'a> {
             cfg.kv_cap
         );
 
-        let mut x = self
-            .device
-            .gather_embed(&self.emb_buf, token, cfg.hidden as u32)?;
+        let mut x = self.device.gather_embed_dequant(
+            &self.emb_raw,
+            self.emb_kind,
+            token,
+            cfg.hidden as u32,
+            cfg.vocab as u32,
+        )?;
 
         for il in 0..cfg.n_layer {
             // attention pre-norm (host, with learned weight)

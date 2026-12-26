@@ -36,11 +36,30 @@ impl Backend {
         })
     }
 
+    /// Enumerate devices, sorted by available VRAM (largest heap first) so the
+    /// caller's `first()` picks the GPU most likely to fit the model.
     pub fn select_devices(&self) -> anyhow::Result<Vec<Device>> {
-        unsafe { self.instance.enumerate_physical_devices() }
+        let mut devices: Vec<(u64, Device)> = unsafe { self.instance.enumerate_physical_devices() }
             .context("vulkan device selection")?
             .into_iter()
-            .map(|physical_device| Device::new(&self.instance, physical_device))
-            .collect()
+            .map(|physical_device| -> anyhow::Result<(u64, Device)> {
+                let memory = unsafe {
+                    self.instance
+                        .get_physical_device_memory_properties(physical_device)
+                };
+                let heap_size = memory
+                    .memory_heaps
+                    .iter()
+                    .map(|heap| heap.size)
+                    .max()
+                    .unwrap_or(0);
+                let device = Device::new(&self.instance, physical_device)?;
+                Ok((heap_size, device))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
+        devices.sort_by(|a, b| b.0.cmp(&a.0));
+
+        Ok(devices.into_iter().map(|(_, device)| device).collect())
     }
 }

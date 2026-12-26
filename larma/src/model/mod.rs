@@ -1,6 +1,5 @@
 pub mod config;
 pub mod dense;
-pub mod dequant;
 pub mod hybrid;
 pub mod sampler;
 pub mod tensor;

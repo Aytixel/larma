@@ -97,6 +97,25 @@ impl<T> Buffer<T> {
         unsafe { std::slice::from_raw_parts_mut(self.ptr.cast::<T>(), self.len) }
     }
 
+    /// Bulk-overwrite this buffer's storage from raw little-endian bytes,
+    /// zero-padding the trailing bytes of the final partial `u32` word. The
+    /// buffer must hold at least `bytes.len().div_ceil(4)` elements.
+    ///
+    /// This bypasses the intermediate `Vec<u32>` that `words_from_bytes`
+    /// builds, so large tensors (e.g. the embedding table) are uploaded in one
+    /// direct copy instead of two full passes.
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        debug_assert!(self.len >= bytes.len().div_ceil(4));
+        unsafe {
+            let dst = self.ptr.cast::<u8>();
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+            let rem = bytes.len() % 4;
+            if rem != 0 {
+                std::ptr::write_bytes(dst.add(bytes.len()), 0u8, 4 - rem);
+            }
+        }
+    }
+
     pub fn as_slice(&self) -> &[T] {
         unsafe { std::slice::from_raw_parts(self.ptr.cast::<T>(), self.len) }
     }

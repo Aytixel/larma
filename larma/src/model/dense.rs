@@ -4,7 +4,7 @@ use larma_shaders::{attention as attn_kernel, rope as rope_kernel};
 
 use crate::model::{
     BuildOptions, Config, Model, ModelBuilder,
-    tensor::{find_tensor, read_tensor_raw, words_from_bytes},
+    tensor::{find_tensor, read_tensor_raw},
 };
 use crate::vulkan::{Buffer, Device};
 
@@ -100,7 +100,7 @@ impl<'a> DenseTransformer<'a> {
             let raw = read_tensor_raw(path, model, t)?;
             let ne = out * inc;
             max_elems = max_elems.max(ne);
-            let buf = device.create_buffer_from(&words_from_bytes(&raw))?;
+            let buf = device.create_buffer_from_bytes(&raw)?;
             Ok(RawW { buf, kind: t.kind })
         };
 
@@ -108,7 +108,7 @@ impl<'a> DenseTransformer<'a> {
             let t = find_tensor(model, name).with_context(|| format!("tensor {name} missing"))?;
             let len = t.shape.iter().product::<u64>() as usize;
             let raw = read_tensor_raw(path, model, t)?;
-            let buf = device.create_buffer_from(&words_from_bytes(&raw))?;
+            let buf = device.create_buffer_from_bytes(&raw)?;
             device.dequant(&buf, t.kind, len as u32, 1)
         };
 
@@ -171,7 +171,7 @@ impl<'a> DenseTransformer<'a> {
         // Input embeddings (eager f16; needed every token for the gather).
         let emb_raw = read_tensor_raw(path, model, tok_embd)?;
         let emb_buf = {
-            let buf = device.create_buffer_from(&words_from_bytes(&emb_raw))?;
+            let buf = device.create_buffer_from_bytes(&emb_raw)?;
             device.dequant(&buf, tok_embd.kind, cfg.vocab as u32, cfg.hidden as u32)?
         };
         let embeddings = emb_buf.as_slice().to_vec();
@@ -181,13 +181,13 @@ impl<'a> DenseTransformer<'a> {
             let raw = read_tensor_raw(path, model, t)?;
             let ne = cfg.vocab * cfg.hidden;
             max_elems = max_elems.max(ne);
-            let buf = device.create_buffer_from(&words_from_bytes(&raw))?;
+            let buf = device.create_buffer_from_bytes(&raw)?;
             RawW { buf, kind: t.kind }
         } else {
             let raw = read_tensor_raw(path, model, tok_embd)?;
             let ne = cfg.vocab * cfg.hidden;
             max_elems = max_elems.max(ne);
-            let buf = device.create_buffer_from(&words_from_bytes(&raw))?;
+            let buf = device.create_buffer_from_bytes(&raw)?;
             RawW {
                 buf,
                 kind: tok_embd.kind,
