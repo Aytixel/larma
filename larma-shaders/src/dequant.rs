@@ -25,7 +25,8 @@ pub struct GatherParams {
     pub kind: u32,
 }
 
-const QK_K: usize = 256;
+/// Superblock size shared by every quant format (256 elements per block).
+pub const QK_K: usize = 256;
 const SCALE_SIZE: usize = 12;
 const B_Q2K: usize = 84;
 const B_Q3K: usize = 110;
@@ -286,6 +287,53 @@ pub fn dequant(
     let flat = c * params.out_rows as usize + r;
 
     out[id] = decode_elem(raw, params.kind, flat) as f16;
+}
+
+/// Block-parallel variant of [`dequant`] for the K-quants: one thread per
+/// 256-element superblock. Each thread decodes its block once into registers
+/// and scatters the 256 f16 values to their row-major output positions,
+/// instead of one thread per element re-decoding the whole block (~256x less
+/// redundant work than the element-parallel kernel).
+///
+/// Blocks are indexed in the column-major flat order, so `flat = blk*256 + e`
+/// and the row-major position is recovered with one div/mod per element.
+#[spirv(compute(threads(256)))]
+pub fn dequant_blocks(
+    #[spirv(global_invocation_id)] global_id: UVec3,
+
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] raw: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] out: &mut [f16],
+    #[spirv(push_constant)] params: &Params,
+) {
+    let blk = global_id.x as usize;
+    let out_rows = params.out_rows as usize;
+    let in_cols = params.in_cols as usize;
+    let numel = out_rows * in_cols;
+    let base = blk * QK_K;
+    if base >= numel {
+        return;
+    }
+
+    let mut y = [0.0f32; QK_K];
+    match params.kind {
+        10 => block_q2_k(raw, blk * B_Q2K, &mut y),
+        11 => block_q3_k(raw, blk * B_Q3K, &mut y),
+        12 => block_q4_k(raw, blk * B_Q4K, &mut y),
+        13 => block_q5_k(raw, blk * B_Q5K, &mut y),
+        14 => block_q6_k(raw, blk * B_Q6K, &mut y),
+        15 => block_q8_k(raw, blk * B_Q8K, &mut y),
+        _ => return,
+    }
+
+    // flat is the column-major storage index; transpose into row-major out.
+    for e in 0..QK_K {
+        let flat = base + e;
+        if flat < numel {
+            let r = flat % out_rows;
+            let c = flat / out_rows;
+            out[r * in_cols + c] = y[e] as f16;
+        }
+    }
 }
 
 /// Gather and dequantize a single embedding row `[hidden]` (row-major

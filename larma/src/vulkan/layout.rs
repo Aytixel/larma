@@ -87,11 +87,16 @@ macro_rules! layout {
             pub fn bind<'a>(
                 &self,
                 command_buffer: &mut super::command::CommandBuffer<'a>,
-                $($buffer_name: $buffer_ty,)+
+                $($buffer_name: &'a $buffer_ty,)+
                 $($constant_name: &$constant_ty)?
             ) {
                 use super::buffer::BufferTrait;
 
+                // Barriers belong to *this* recording: round-robin command
+                // buffers carry over whatever the previous (possibly longer)
+                // submission of the same handle recorded, and stale ranges
+                // past the current dispatch can fault on some drivers.
+                command_buffer.buffer_memory_barriers.clear();
                 command_buffer.buffer_memory_barriers.extend([$($buffer_name.buffer_memory_barrier()),+]);
 
                 let mut descriptor_writes = Vec::new();

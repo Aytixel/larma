@@ -5,7 +5,6 @@ pub mod add;
 pub mod argmax;
 pub mod attention;
 pub mod conv1d;
-pub mod copy;
 pub mod delta_net;
 pub mod dequant;
 pub mod gated_attention;

@@ -301,7 +301,7 @@ impl<'a> HybridTransformer<'a> {
             let len = t.shape.iter().product::<u64>() as usize;
             let buf = device.upload_to_gpu::<u32>(&raw)?;
             let mut tmp = device.create_device_buffer::<f16>(len)?;
-            device.dequant_into(&buf, t.kind, len as u32, 1, &mut tmp)?;
+            device.dequant(&buf, t.kind, len as u32, 1, &mut tmp)?;
             let f16v = device.download(&tmp)?;
             Ok(f16v.iter().map(|&v| v as f32).collect())
         };
@@ -312,7 +312,7 @@ impl<'a> HybridTransformer<'a> {
             let raw = read_tensor_raw(path, model, t)?;
             let buf = device.upload_to_gpu::<u32>(&raw)?;
             let mut tmp = device.create_device_buffer::<f16>(channels * d_conv)?;
-            device.dequant_into(&buf, t.kind, channels as u32, d_conv as u32, &mut tmp)?;
+            device.dequant(&buf, t.kind, channels as u32, d_conv as u32, &mut tmp)?;
             let sl = device.download(&tmp)?;
             let mut w = vec![0.0f16; d_conv * channels];
             for c in 0..channels {
@@ -615,14 +615,18 @@ impl<'a> HybridTransformer<'a> {
         x: &Buffer<f16>,
         out: &mut Buffer<f16>,
     ) -> Result<()> {
-        device.dequant_into(
+        device.dequant(
             &raw.buf,
             raw.kind,
             rows as u32,
             cols as u32,
             dequant_scratch,
         )?;
-        device.matmul_gemv_into(dequant_scratch, x, rows as u32, cols as u32, out)
+        // The GEMM reads the scratch on the compute queue while the dequant
+        // may still be running on the transfer queue; join first (no-op when
+        // nothing is in flight).
+        device.dequant_join()?;
+        device.matmul_gemv(dequant_scratch, x, rows as u32, cols as u32, out)
     }
 
     /// Run the recurrent (gated delta-net) layer entirely on the GPU.
@@ -846,7 +850,7 @@ impl<'a> Model for HybridTransformer<'a> {
             config.kv_cap
         );
 
-        self.device.gather_embed_dequant_into(
+        self.device.gather_embed_dequant(
             &self.emb_raw,
             self.emb_kind,
             token,
@@ -861,9 +865,12 @@ impl<'a> Model for HybridTransformer<'a> {
 
         for il in 0..config.n_layer {
             // attention pre-norm (GPU weighted RMSNorm on a copy of x)
-            self.device.copy_into(&self.x, &mut norm_buf)?;
-            self.device
-                .rms_norm_weighted(&mut norm_buf, &self.attn_norm[il], config.eps)?;
+            self.device.rms_norm_weighted(
+                &self.x,
+                &self.attn_norm[il],
+                &mut norm_buf,
+                config.eps,
+            )?;
 
             let attn_out = if config.is_recr(il) {
                 self.linear_attention(il, &norm_buf)?
@@ -874,32 +881,37 @@ impl<'a> Model for HybridTransformer<'a> {
             self.device.add(&mut self.x, &attn_out_buf)?;
 
             // FFN (post-attention norm on GPU, separate residual)
-            self.device.copy_into(&self.x, &mut norm_buf)?;
-            self.device
-                .rms_norm_weighted(&mut norm_buf, &self.post_norm[il], config.eps)?;
+            self.device.rms_norm_weighted(
+                &self.x,
+                &self.post_norm[il],
+                &mut norm_buf,
+                config.eps,
+            )?;
 
-            self.device.dequant_into(
+            self.device.dequant(
                 &self.ffn_gate[il].buf,
                 self.ffn_gate[il].kind,
                 config.intermediate as u32,
                 config.hidden as u32,
                 &mut self.dequant_scratch,
             )?;
-            self.device.matmul_gemv_into(
+            self.device.dequant_join()?;
+            self.device.matmul_gemv(
                 &self.dequant_scratch,
                 &norm_buf,
                 config.intermediate as u32,
                 config.hidden as u32,
                 &mut self.gate,
             )?;
-            self.device.dequant_into(
+            self.device.dequant(
                 &self.ffn_up[il].buf,
                 self.ffn_up[il].kind,
                 config.intermediate as u32,
                 config.hidden as u32,
                 &mut self.dequant_scratch,
             )?;
-            self.device.matmul_gemv_into(
+            self.device.dequant_join()?;
+            self.device.matmul_gemv(
                 &self.dequant_scratch,
                 &norm_buf,
                 config.intermediate as u32,
@@ -908,14 +920,15 @@ impl<'a> Model for HybridTransformer<'a> {
             )?;
             self.device.silu(&mut self.gate)?;
             self.device.mul(&mut self.up, &self.gate)?;
-            self.device.dequant_into(
+            self.device.dequant(
                 &self.ffn_down[il].buf,
                 self.ffn_down[il].kind,
                 config.hidden as u32,
                 config.intermediate as u32,
                 &mut self.dequant_scratch,
             )?;
-            self.device.matmul_gemv_into(
+            self.device.dequant_join()?;
+            self.device.matmul_gemv(
                 &self.dequant_scratch,
                 &self.up,
                 config.hidden as u32,
@@ -926,9 +939,8 @@ impl<'a> Model for HybridTransformer<'a> {
         }
 
         // final norm + LM head
-        self.device.copy_into(&self.x, &mut norm_buf)?;
         self.device
-            .rms_norm_weighted(&mut norm_buf, &self.output_norm, config.eps)?;
+            .rms_norm_weighted(&self.x, &self.output_norm, &mut norm_buf, config.eps)?;
 
         // Chunked LM head: dequant + GEMV a block of vocab rows at a time into
         // the shared scratch. Avoids materializing a ~2GB f16 dequant of the
@@ -939,14 +951,15 @@ impl<'a> Model for HybridTransformer<'a> {
         let mut start = 0u32;
         while start < vocab {
             let rows = (vocab - start).min(OUT_HEAD_CHUNK as u32);
-            self.device.dequant_into(
+            self.device.dequant(
                 &self.output_head.buf,
                 self.output_head.kind,
                 rows,
                 hidden,
                 &mut self.dequant_scratch,
             )?;
-            self.device.matmul_gemv_into(
+            self.device.dequant_join()?;
+            self.device.matmul_gemv(
                 &self.dequant_scratch,
                 &norm_buf,
                 rows,

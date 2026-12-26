@@ -2,14 +2,13 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     ffi::{CStr, CString},
-    time::Instant,
 };
 
 use anyhow::{Context, ensure};
 use ash::vk;
 use ash::vk::Handle;
 use larma_shaders::{
-    argmax, attention, conv1d, copy, delta_net, dequant, gated_attention, gather, matmul_gemm,
+    argmax, attention, conv1d, delta_net, dequant, gated_attention, gather, matmul_gemm,
     matmul_gemv, qk_rope, rms_norm, rope,
 };
 
@@ -25,6 +24,9 @@ use crate::{
         layout::MemoryLayout,
     },
 };
+
+/// Dequant workgroup size of the block-parallel kernel.
+const DEQUANT_WG: u32 = 256;
 
 pub struct Device {
     device: ash::Device,
@@ -76,18 +78,15 @@ impl Device {
         let queue_families =
             unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
 
-        let mut compute_queue_family = None;
-
-        for (index, family) in queue_families.iter().enumerate() {
-            let index = index as u32;
-            let supports_compute = family.queue_flags.contains(vk::QueueFlags::COMPUTE);
-
-            if supports_compute && compute_queue_family.is_none() {
-                compute_queue_family = Some(index);
-            }
-        }
-
-        let compute_queue_family = compute_queue_family.context("no compute queue family found")?;
+        // First family with compute support. (A transfer-only family used to
+        // be requested for async dequant side-loading; the block kernel made
+        // the compute-queue path fast enough on its own.)
+        let compute_queue_family = queue_families
+            .iter()
+            .enumerate()
+            .find(|(_, f)| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
+            .map(|(i, _)| i as u32)
+            .context("no compute queue family found")?;
 
         let mut queue_create_infos = Vec::new();
         queue_create_infos.push(
@@ -128,6 +127,8 @@ impl Device {
             )
         }
         .context("shader module creation")?;
+
+        log::info!("vulkan device: [{vendor_id:x}:{device_id:x}] {device_type:?} - {name}");
 
         Ok(Self {
             device,
@@ -322,25 +323,19 @@ impl Device {
 
     fn x_inplace_operation(&self, kernel_name: &str, x: &mut Buffer<f16>) -> anyhow::Result<()> {
         let n = x.len() as u32;
-
         let groups = n.div_ceil(256);
+        log::debug!("{kernel_name}: n={n}");
         let [pipeline] = self.create_compute_pipelines(
             &self.layouts.x_inplace_operation,
             [&CString::new(format!("{kernel_name}::{kernel_name}"))?],
         )?;
-
         let mut command_buffer = self.command_pool.buffer()?;
-
         self.layouts
             .x_inplace_operation
             .bind(&mut command_buffer, x, &n);
         command_buffer.dispatch(pipeline, groups, 1, 1)?;
         command_buffer.submit(self.queue, &self.fence)?;
-
         self.fence.wait()?;
-
-        log::debug!("{kernel_name}: n={n}");
-
         Ok(())
     }
 
@@ -356,27 +351,20 @@ impl Device {
             x.len(),
             y.len()
         );
-
         let n = x.len() as u32;
-
         let groups = n.div_ceil(256);
+        log::debug!("{kernel_name}: n={n}");
         let [pipeline] = self.create_compute_pipelines(
             &self.layouts.x_y_inplace_operation,
             [&CString::new(format!("{kernel_name}::{kernel_name}"))?],
         )?;
-
         let mut command_buffer = self.command_pool.buffer()?;
-
         self.layouts
             .x_y_inplace_operation
             .bind(&mut command_buffer, x, y, &n);
         command_buffer.dispatch(pipeline, groups, 1, 1)?;
         command_buffer.submit(self.queue, &self.fence)?;
-
         self.fence.wait()?;
-
-        log::debug!("{kernel_name}: n={n}");
-
         Ok(())
     }
 
@@ -388,35 +376,20 @@ impl Device {
         self.x_y_inplace_operation("mul", x, y)
     }
 
-    /// `dst[i] = src[i]` for `i < src.len()`.
-    pub fn copy_into(&self, src: &Buffer<f16>, dst: &mut Buffer<f16>) -> anyhow::Result<()> {
-        let n = src.len() as u32;
-        ensure!(dst.len() >= src.len(), "copy_into size mismatch");
-        let params = copy::Params { n };
-        let groups = (n as usize).div_ceil(256) as u32;
-        let [pipeline] = self.create_compute_pipelines(&self.layouts.copy, [c"copy::copy"])?;
-        let mut command_buffer = self.command_pool.buffer()?;
-        self.layouts
-            .copy
-            .bind(&mut command_buffer, src, dst, &params);
-        command_buffer.dispatch(pipeline, groups, 1, 1)?;
-        command_buffer.submit(self.queue, &self.fence)?;
-        self.fence.wait()?;
-        log::debug!("copy: n={n}");
-        Ok(())
-    }
-
-    pub fn rms_norm(&self, x: &mut Buffer<f16>, epsilon: f32) -> anyhow::Result<()> {
+    pub fn rms_norm(
+        &self,
+        x: &Buffer<f16>,
+        out: &mut Buffer<f16>,
+        epsilon: f32,
+    ) -> anyhow::Result<()> {
         ensure!(!x.is_empty(), "rms_norm requires at least one element");
-
         let params = rms_norm::Params {
             n: x.len() as u32,
             epsilon,
         };
-
         let groups = x.len().div_ceil(rms_norm::WORKGROUP_THREADS);
-        let partials = self.create_device_buffer::<f16>(groups)?;
-
+        let mut partials = self.create_device_buffer::<f16>(groups)?;
+        log::debug!("rms_norm: params={params:?}");
         let [reduce_pipeline, normalize_pipeline] = self.create_compute_pipelines(
             &self.layouts.rms_norm,
             [
@@ -424,20 +397,14 @@ impl Device {
                 c"rms_norm::rms_norm_normalize",
             ],
         )?;
-
         let mut command_buffer = self.command_pool.buffer()?;
-
         self.layouts
             .rms_norm
-            .bind(&mut command_buffer, x, &partials, &params);
+            .bind(&mut command_buffer, x, out, &mut partials, &params);
         command_buffer.dispatch(reduce_pipeline, groups as u32, 1, 1)?;
         command_buffer.dispatch(normalize_pipeline, groups as u32, 1, 1)?;
         command_buffer.submit(self.queue, &self.fence)?;
-
         self.fence.wait()?;
-
-        log::debug!("rms_norm: params={params:?}");
-
         Ok(())
     }
 
@@ -445,40 +412,14 @@ impl Device {
     /// Reuses the `rms_norm_reduce` pass; only the normalize stage differs.
     pub fn rms_norm_weighted(
         &self,
-        x: &mut Buffer<f16>,
+        x: &Buffer<f16>,
         w: &Buffer<f16>,
+        out: &mut Buffer<f16>,
         epsilon: f32,
     ) -> anyhow::Result<()> {
-        ensure!(
-            !x.is_empty() && x.len() == w.len(),
-            "rms_norm_weighted size mismatch"
-        );
-
-        let params = rms_norm::Params {
-            n: x.len() as u32,
-            epsilon,
-        };
-        let groups = x.len().div_ceil(rms_norm::WORKGROUP_THREADS);
-        let partials = self.create_device_buffer::<f16>(groups)?;
-
-        let [reduce_pipeline, normalize_pipeline] = self.create_compute_pipelines(
-            &self.layouts.rms_norm_weighted,
-            [
-                c"rms_norm::rms_norm_reduce",
-                c"rms_norm::rms_norm_weighted_normalize",
-            ],
-        )?;
-
-        let mut command_buffer = self.command_pool.buffer()?;
-        self.layouts
-            .rms_norm_weighted
-            .bind(&mut command_buffer, x, &partials, w, &params);
-        command_buffer.dispatch(reduce_pipeline, groups as u32, 1, 1)?;
-        command_buffer.dispatch(normalize_pipeline, groups as u32, 1, 1)?;
-        command_buffer.submit(self.queue, &self.fence)?;
-        self.fence.wait()?;
-
         log::debug!("rms_norm_weighted: n={}", x.len());
+        self.rms_norm(x, out, epsilon)?;
+        self.mul(out, w)?;
         Ok(())
     }
 
@@ -492,18 +433,13 @@ impl Device {
 
     pub fn rope(&self, x: &mut Buffer<f16>, params: &rope::Params) -> anyhow::Result<()> {
         let groups = x.len().div_ceil(256) as u32;
+        log::debug!("rope: params={params:?}");
         let [pipeline] = self.create_compute_pipelines(&self.layouts.rope, [c"rope::rope"])?;
-
         let mut command_buffer = self.command_pool.buffer()?;
-
         self.layouts.rope.bind(&mut command_buffer, x, params);
         command_buffer.dispatch(pipeline, groups, 1, 1)?;
         command_buffer.submit(self.queue, &self.fence)?;
-
         self.fence.wait()?;
-
-        log::debug!("rope: params={params:?}");
-
         Ok(())
     }
 
@@ -515,21 +451,16 @@ impl Device {
         out: &mut Buffer<f16>,
         params: &attention::Params,
     ) -> anyhow::Result<()> {
+        log::debug!("attention: params={params:?}");
         let [pipeline] =
             self.create_compute_pipelines(&self.layouts.attention, [c"attention::attention"])?;
-
         let mut command_buffer = self.command_pool.buffer()?;
-
         self.layouts
             .attention
             .bind(&mut command_buffer, q, k, v, out, params);
         command_buffer.dispatch(pipeline, params.n_head, 1, 1)?;
         command_buffer.submit(self.queue, &self.fence)?;
-
         self.fence.wait()?;
-
-        log::debug!("attention: params={params:?}");
-
         Ok(())
     }
 
@@ -547,9 +478,9 @@ impl Device {
         gate: &mut Buffer<f16>,
         params: &qk_rope::Params,
     ) -> anyhow::Result<()> {
+        log::debug!("qk_norm_rope: params={params:?}");
         let [pipeline] =
             self.create_compute_pipelines(&self.layouts.qk_rope, [c"qk_rope::qk_norm_rope"])?;
-
         let groups = (params.n_head + params.n_head_kv) as usize;
         let mut command_buffer = self.command_pool.buffer()?;
         self.layouts.qk_rope.bind(
@@ -565,8 +496,6 @@ impl Device {
         command_buffer.dispatch(pipeline, groups as u32, 1, 1)?;
         command_buffer.submit(self.queue, &self.fence)?;
         self.fence.wait()?;
-
-        log::debug!("qk_norm_rope: params={params:?}");
         Ok(())
     }
 
@@ -580,6 +509,7 @@ impl Device {
     ) -> anyhow::Result<()> {
         let params = gated_attention::Params { n };
         let groups = (n as usize).div_ceil(256) as u32;
+        log::debug!("gated_attention: n={n}");
         let [pipeline] = self.create_compute_pipelines(
             &self.layouts.gated_attention,
             [c"gated_attention::gated_attention"],
@@ -591,13 +521,11 @@ impl Device {
         command_buffer.dispatch(pipeline, groups, 1, 1)?;
         command_buffer.submit(self.queue, &self.fence)?;
         self.fence.wait()?;
-
-        log::debug!("gated_attention: n={n}");
         Ok(())
     }
 
     /// Copy one token's embedding row from `emb` into `out` (`[hidden]`).
-    pub fn gather_embed_into(
+    pub fn gather_embed(
         &self,
         emb: &Buffer<f16>,
         token: u32,
@@ -620,7 +548,7 @@ impl Device {
 
     /// Gather and dequantize one token's embedding row from raw `u32` bytes
     /// into `out` (`[hidden]`).
-    pub fn gather_embed_dequant_into(
+    pub fn gather_embed_dequant(
         &self,
         raw: &Buffer<u32>,
         kind: u32,
@@ -654,7 +582,11 @@ impl Device {
     /// `f16` buffer laid out row-major `[out_rows, in_cols]`. `dst` must have
     /// at least `out_rows * in_cols` elements (it may be larger and is
     /// reused across dequants to keep VRAM low).
-    pub fn dequant_into(
+    ///
+    /// K-quant types (block sizes 84..292 bytes) run the block-parallel
+    /// kernel — one thread per 256-element block — which is orders of
+    /// magnitude cheaper than one thread per element.
+    pub fn dequant(
         &self,
         raw: &Buffer<u32>,
         kind: u32,
@@ -669,9 +601,30 @@ impl Device {
             out_rows,
             in_cols,
         };
+        log::debug!("dequant: kind={kind} {out_rows}x{in_cols}");
+
+        let block_parallel = matches!(kind, 10..=15);
+
+        if block_parallel {
+            let [pipeline] =
+                self.create_compute_pipelines(&self.layouts.dequant, [c"dequant::dequant_blocks"])?;
+            let blocks = numel.div_ceil(dequant::QK_K);
+            let groups = (blocks as u32).div_ceil(DEQUANT_WG);
+
+            let mut command_buffer = self.command_pool.buffer()?;
+            self.layouts
+                .dequant
+                .bind(&mut command_buffer, raw, dst, &params);
+            command_buffer.dispatch(pipeline, groups, 1, 1)?;
+            command_buffer.submit(self.queue, &self.fence)?;
+            self.fence.wait()?;
+            return Ok(());
+        }
+
+        // Unquantized / Q8_0 fall-through: element-parallel kernel.
         let [pipeline] =
             self.create_compute_pipelines(&self.layouts.dequant, [c"dequant::dequant"])?;
-        let groups = (numel as u32).div_ceil(256);
+        let groups = (numel.div_ceil(256)) as u32;
         let mut command_buffer = self.command_pool.buffer()?;
         self.layouts
             .dequant
@@ -679,28 +632,28 @@ impl Device {
         command_buffer.dispatch(pipeline, groups, 1, 1)?;
         command_buffer.submit(self.queue, &self.fence)?;
         self.fence.wait()?;
-        log::debug!("dequant: kind={kind} {out_rows}x{in_cols}");
         Ok(())
     }
 
-    /// Allocate a fresh `f16` buffer and dequantize `raw` into it. Intended for
-    /// the large LM-head projection where a persistent scratch would be too big.
-    pub fn dequant(
-        &self,
-        raw: &Buffer<u32>,
-        kind: u32,
-        out_rows: u32,
-        in_cols: u32,
-    ) -> anyhow::Result<Buffer<f16>> {
-        let numel = out_rows as usize * in_cols as usize;
-        let mut out = self.create_buffer(numel)?;
-        self.dequant_into(raw, kind, out_rows, in_cols, &mut out)?;
-        Ok(out)
+    /// Dequant group count for the block kernel (blocks of `QK_K` elements,
+    /// `DEQUANT_WG` blocks per workgroup).
+    #[allow(dead_code)]
+    pub fn dequant_groups(&self, numel: usize) -> u32 {
+        let blocks = numel.div_ceil(dequant::QK_K);
+        (blocks as u32).div_ceil(DEQUANT_WG)
+    }
+
+    /// No-op join kept for call sites: dequants are submitted synchronously
+    /// on the compute queue now, so nothing is ever in flight when a GEMV
+    /// reads the scratch.
+    #[allow(dead_code)]
+    pub fn dequant_join(&self) -> anyhow::Result<()> {
+        Ok(())
     }
 
     /// Write the result of a matrix-vector multiply into the caller-provided
     /// `output` buffer (`[rows]`), reused across calls to avoid allocation churn.
-    pub fn matmul_gemv_into(
+    pub fn matmul_gemv(
         &self,
         a: &Buffer<f16>,
         x: &Buffer<f16>,
@@ -712,16 +665,15 @@ impl Device {
             a.len() >= rows as usize * cols as usize
                 && x.len() >= cols as usize
                 && output.len() >= rows as usize,
-            "matmul_gemv_into buffer sizes mismatch: a={} x={} out={} rows={rows} cols={cols}",
+            "matmul_gemv buffer sizes mismatch: a={} x={} out={} rows={rows} cols={cols}",
             a.len(),
             x.len(),
             output.len()
         );
-
         let params = matmul_gemv::Params { rows, cols };
+        log::debug!("matmul_gemv: params={params:?}");
         let [pipeline] = self
             .create_compute_pipelines(&self.layouts.matmul_gemv, [c"matmul_gemv::matmul_gemv"])?;
-
         let mut command_buffer = self.command_pool.buffer()?;
         self.layouts
             .matmul_gemv
@@ -729,14 +681,12 @@ impl Device {
         command_buffer.dispatch(pipeline, rows, 1, 1)?;
         command_buffer.submit(self.queue, &self.fence)?;
         self.fence.wait()?;
-
-        log::debug!("matmul_gemv_into: params={params:?}");
         Ok(())
     }
 
     /// Write the result of a matrix multiply into the caller-provided `output`
     /// buffer (`[rows_m * cols_n]`), reused across calls to avoid allocation churn.
-    pub fn matmul_gemm_into(
+    pub fn matmul_gemm(
         &self,
         a: &Buffer<f16>,
         b: &Buffer<f16>,
@@ -749,23 +699,21 @@ impl Device {
             a.len() >= rows_m as usize * cols_k as usize
                 && b.len() >= cols_k as usize * cols_n as usize
                 && output.len() >= rows_m as usize * cols_n as usize,
-            "matmul_gemm_into buffer sizes mismatch: a={} b={} out={} m={rows_m} k={cols_k} n={cols_n}",
+            "matmul_gemm buffer sizes mismatch: a={} b={} out={} m={rows_m} k={cols_k} n={cols_n}",
             a.len(),
             b.len(),
             output.len()
         );
-
         let params = matmul_gemm::Params {
             rows_m,
             cols_k,
             cols_n,
         };
+        log::debug!("matmul_gemm: params={params:?}");
         let [pipeline] = self
             .create_compute_pipelines(&self.layouts.matmul_gemm, [c"matmul_gemm::matmul_gemm"])?;
-
         let groups_x = cols_n.div_ceil(matmul_gemm::TILE);
         let groups_y = rows_m.div_ceil(matmul_gemm::TILE);
-
         let mut command_buffer = self.command_pool.buffer()?;
         self.layouts
             .matmul_gemm
@@ -773,8 +721,6 @@ impl Device {
         command_buffer.dispatch(pipeline, groups_x, groups_y, 1)?;
         command_buffer.submit(self.queue, &self.fence)?;
         self.fence.wait()?;
-
-        log::debug!("matmul_gemm_into: params={params:?}");
         Ok(())
     }
 
@@ -821,6 +767,7 @@ impl Device {
         out: &mut Buffer<f16>,
         params: &delta_net::DeltaParams,
     ) -> anyhow::Result<()> {
+        log::debug!("delta_net: params={params:?}");
         let [pipeline] =
             self.create_compute_pipelines(&self.layouts.delta_net, [c"delta_net::delta_net"])?;
         let groups = params.num_v_heads;
@@ -841,7 +788,6 @@ impl Device {
         command_buffer.dispatch(pipeline, groups, 1, 1)?;
         command_buffer.submit(self.queue, &self.fence)?;
         self.fence.wait()?;
-        log::debug!("delta_net: params={params:?}");
         Ok(())
     }
 
@@ -851,27 +797,21 @@ impl Device {
             "argmax buffer size mismatch: x={} rows={rows} cols={cols}",
             x.len()
         );
-
-        let instant = Instant::now();
-
         let params = argmax::Params { rows, cols };
-
         let cols_groups = cols.div_ceil(argmax::WORKGROUP_THREADS as u32);
-        let mut output = self.create_buffer(rows as usize)?;
+        let output = self.create_buffer(rows as usize)?;
         let partial_values = self.create_device_buffer::<f16>((cols_groups * rows) as usize)?;
         let partial_indexes = self.create_device_buffer::<u32>((cols_groups * rows) as usize)?;
-
+        log::debug!("argmax: params={params:?}");
         let [reduce_pipeline, select_pipeline] = self.create_compute_pipelines(
             &self.layouts.argmax,
             [c"argmax::argmax_reduce", c"argmax::argmax_select"],
         )?;
-
         let mut command_buffer = self.command_pool.buffer()?;
-
         self.layouts.argmax.bind(
             &mut command_buffer,
             x,
-            &mut output,
+            &output,
             &partial_values,
             &partial_indexes,
             &params,
@@ -879,12 +819,7 @@ impl Device {
         command_buffer.dispatch(reduce_pipeline, cols_groups, rows, 1)?;
         command_buffer.dispatch(select_pipeline, rows, 1, 1)?;
         command_buffer.submit(self.queue, &self.fence)?;
-
         self.fence.wait()?;
-
-        log::debug!("argmax: params={params:?}");
-        log::info!("argmax: time={:?}", instant.elapsed());
-
         Ok(output)
     }
 }
@@ -905,9 +840,7 @@ struct Layouts {
     descriptor_pool: vk::DescriptorPool,
     x_inplace_operation: XInplaceOperation,
     x_y_inplace_operation: XYInplaceOperatrion,
-    copy: CopyLayout,
     rms_norm: RmsNormLayout,
-    rms_norm_weighted: RmsNormWeightedLayout,
     matmul_gemv: MatmulGemvLayout,
     matmul_gemm: MatmulGemmLayout,
     argmax: ArgmaxLayout,
@@ -930,9 +863,7 @@ impl Layouts {
                     .max_sets(
                         XInplaceOperation::set_count()
                             + XYInplaceOperatrion::set_count()
-                            + CopyLayout::set_count()
                             + RmsNormLayout::set_count()
-                            + RmsNormWeightedLayout::set_count()
                             + MatmulGemvLayout::set_count()
                             + MatmulGemmLayout::set_count()
                             + ArgmaxLayout::set_count()
@@ -950,9 +881,7 @@ impl Layouts {
                         ty: vk::DescriptorType::STORAGE_BUFFER,
                         descriptor_count: XInplaceOperation::binding_count()
                             + XYInplaceOperatrion::binding_count()
-                            + CopyLayout::binding_count()
                             + RmsNormLayout::binding_count()
-                            + RmsNormWeightedLayout::binding_count()
                             + MatmulGemvLayout::binding_count()
                             + MatmulGemmLayout::binding_count()
                             + ArgmaxLayout::binding_count()
@@ -976,9 +905,7 @@ impl Layouts {
             descriptor_pool,
             x_inplace_operation: XInplaceOperation::new(device, descriptor_pool)?,
             x_y_inplace_operation: XYInplaceOperatrion::new(device, descriptor_pool)?,
-            copy: CopyLayout::new(device, descriptor_pool)?,
             rms_norm: RmsNormLayout::new(device, descriptor_pool)?,
-            rms_norm_weighted: RmsNormWeightedLayout::new(device, descriptor_pool)?,
             matmul_gemv: MatmulGemvLayout::new(device, descriptor_pool)?,
             matmul_gemm: MatmulGemmLayout::new(device, descriptor_pool)?,
             argmax: ArgmaxLayout::new(device, descriptor_pool)?,
@@ -997,7 +924,7 @@ impl Layouts {
 
 layout! {
     struct XInplaceOperation<const n: u32> {
-        x: &'a mut Buffer<f16>
+        x: Buffer<f16>
     },
     set = [
         [x]
@@ -1005,49 +932,32 @@ layout! {
 }
 layout! {
     struct XYInplaceOperatrion<const n: u32> {
-        x: &'a mut Buffer<f16>,
-        y: &'a Buffer<f16>
+        x: Buffer<f16>,
+        y: Buffer<f16>
     },
     set = [
         [x, y]
     ]
 }
 layout! {
-    struct CopyLayout<const params: copy::Params> {
-        src: &'a Buffer<f16>,
-        dst: &'a mut Buffer<f16>
-    },
-    set = [
-        [src, dst]
-    ]
-}
-layout! {
     struct RmsNormLayout<const params: rms_norm::Params> {
-        x: &'a mut Buffer<f16>,
-        partials: &'a Buffer<f16>
+        x: Buffer<f16>,
+        out: Buffer<f16>,
+        partials: Buffer<f16>
     },
     set = [
-        [x, partials]
-    ]
-}
-layout! {
-    struct RmsNormWeightedLayout<const params: rms_norm::Params> {
-        x: &'a mut Buffer<f16>,
-        partials: &'a Buffer<f16>,
-        w: &'a Buffer<f16>
-    },
-    set = [
-        [x, partials, w]
+        [x, partials],
+        [out, partials]
     ]
 }
 layout! {
     struct QkRopeLayout<const params: qk_rope::Params> {
-        q_combined: &'a Buffer<f16>,
-        q_norm_w: &'a Buffer<f16>,
-        k: &'a mut Buffer<f16>,
-        k_norm_w: &'a Buffer<f16>,
-        q: &'a mut Buffer<f16>,
-        gate: &'a mut Buffer<f16>
+        q_combined: Buffer<f16>,
+        q_norm_w: Buffer<f16>,
+        k: Buffer<f16>,
+        k_norm_w: Buffer<f16>,
+        q: Buffer<f16>,
+        gate: Buffer<f16>
     },
     set = [
         [q_combined, q_norm_w, k, k_norm_w, q, gate]
@@ -1055,9 +965,9 @@ layout! {
 }
 layout! {
     struct GatedAttentionLayout<const params: gated_attention::Params> {
-        attn: &'a Buffer<f16>,
-        gate: &'a Buffer<f16>,
-        out: &'a mut Buffer<f16>
+        attn: Buffer<f16>,
+        gate: Buffer<f16>,
+        out: Buffer<f16>
     },
     set = [
         [attn, gate, out]
@@ -1065,9 +975,9 @@ layout! {
 }
 layout! {
     struct MatmulGemvLayout<const params: matmul_gemv::Params> {
-        a: &'a Buffer<f16>,
-        x: &'a Buffer<f16>,
-        output: &'a mut Buffer<f16>
+        a: Buffer<f16>,
+        x: Buffer<f16>,
+        output: Buffer<f16>
     },
     set = [
         [a, x, output]
@@ -1075,9 +985,9 @@ layout! {
 }
 layout! {
     struct MatmulGemmLayout<const params: matmul_gemm::Params> {
-        a: &'a Buffer<f16>,
-        b: &'a Buffer<f16>,
-        output: &'a mut Buffer<f16>
+        a: Buffer<f16>,
+        b: Buffer<f16>,
+        output: Buffer<f16>
     },
     set = [
         [a, b, output]
@@ -1085,10 +995,10 @@ layout! {
 }
 layout! {
     struct ArgmaxLayout<const params: argmax::Params> {
-        x: &'a Buffer<f16>,
-        output: &'a mut Buffer<u32>,
-        partial_values: &'a Buffer<f16>,
-        partial_indexes: &'a Buffer<u32>
+        x: Buffer<f16>,
+        output: Buffer<u32>,
+        partial_values: Buffer<f16>,
+        partial_indexes: Buffer<u32>
     },
     set = [
         [x, partial_values, partial_indexes],
@@ -1097,7 +1007,7 @@ layout! {
 }
 layout! {
     struct RopeLayout<const params: rope::Params> {
-        x: &'a mut Buffer<f16>
+        x: Buffer<f16>
     },
     set = [
         [x]
@@ -1105,10 +1015,10 @@ layout! {
 }
 layout! {
     struct AttentionLayout<const params: attention::Params> {
-        q: &'a Buffer<f16>,
-        k: &'a Buffer<f16>,
-        v: &'a Buffer<f16>,
-        out: &'a mut Buffer<f16>
+        q: Buffer<f16>,
+        k: Buffer<f16>,
+        v: Buffer<f16>,
+        out: Buffer<f16>
     },
     set = [
         [q, k, v, out]
@@ -1116,11 +1026,11 @@ layout! {
 }
 layout! {
     struct Conv1dLayout<const params: conv1d::ConvParams> {
-        qkv: &'a Buffer<f16>,
-        w: &'a Buffer<f16>,
-        hist: &'a mut Buffer<f16>,
-        count: &'a mut Buffer<u32>,
-        out: &'a mut Buffer<f16>
+        qkv: Buffer<f16>,
+        w: Buffer<f16>,
+        hist: Buffer<f16>,
+        count: Buffer<u32>,
+        out: Buffer<f16>
     },
     set = [
         [qkv, hist, count],
@@ -1129,15 +1039,15 @@ layout! {
 }
 layout! {
     struct DeltaNetLayout<const params: delta_net::DeltaParams> {
-        conv_out: &'a Buffer<f16>,
-        state: &'a mut Buffer<f16>,
-        z: &'a Buffer<f16>,
-        ssm_norm: &'a Buffer<f16>,
-        alpha: &'a Buffer<f16>,
-        beta_raw: &'a Buffer<f16>,
-        dt_bias: &'a Buffer<f16>,
-        a: &'a Buffer<f16>,
-        out: &'a mut Buffer<f16>
+        conv_out: Buffer<f16>,
+        state: Buffer<f16>,
+        z: Buffer<f16>,
+        ssm_norm: Buffer<f16>,
+        alpha: Buffer<f16>,
+        beta_raw: Buffer<f16>,
+        dt_bias: Buffer<f16>,
+        a: Buffer<f16>,
+        out: Buffer<f16>
     },
     set = [
         [conv_out, state, z, ssm_norm, alpha, beta_raw, dt_bias, a, out]
@@ -1145,8 +1055,8 @@ layout! {
 }
 layout! {
     struct DequantLayout<const params: dequant::Params> {
-        raw: &'a Buffer<u32>,
-        out: &'a mut Buffer<f16>
+        raw: Buffer<u32>,
+        out: Buffer<f16>
     },
     set = [
         [raw, out]
@@ -1154,8 +1064,8 @@ layout! {
 }
 layout! {
     struct GatherLayout<const params: gather::Params> {
-        emb: &'a Buffer<f16>,
-        out: &'a mut Buffer<f16>
+        emb: Buffer<f16>,
+        out: Buffer<f16>
     },
     set = [
         [emb, out]
@@ -1163,8 +1073,8 @@ layout! {
 }
 layout! {
     struct GatherDequantLayout<const params: dequant::GatherParams> {
-        raw: &'a Buffer<u32>,
-        out: &'a mut Buffer<f16>
+        raw: Buffer<u32>,
+        out: Buffer<f16>
     },
     set = [
         [raw, out]

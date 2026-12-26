@@ -1,5 +1,4 @@
 pub mod config;
-pub mod dense;
 pub mod hybrid;
 pub mod sampler;
 pub mod tensor;
@@ -60,10 +59,7 @@ pub struct Registry {
 impl Registry {
     pub fn new() -> Self {
         Self {
-            builders: vec![
-                Box::new(dense::DenseTransformerBuilder::new()),
-                Box::new(hybrid::HybridTransformerBuilder::new()),
-            ],
+            builders: vec![Box::new(hybrid::HybridTransformerBuilder::new())],
         }
     }
 

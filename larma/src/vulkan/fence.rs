@@ -30,6 +30,21 @@ impl Fence {
 
         Ok(())
     }
+
+    /// Reset to unsignaled. Required before the fence can be associated
+    /// with a new submission (a fence that is already signaled and has no
+    /// pending submission is a validation error, and some drivers take the
+    /// queue down with it).
+    #[allow(dead_code)]
+    pub fn reset(&self) -> anyhow::Result<()> {
+        unsafe {
+            self.device
+                .reset_fences(&[self.handle])
+                .context("fence reset")?;
+        }
+
+        Ok(())
+    }
 }
 
 impl Drop for Fence {
