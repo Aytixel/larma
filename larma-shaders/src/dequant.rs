@@ -3,7 +3,7 @@ use glam::UVec3;
 use spirv_std::spirv;
 
 /// Raw tensor bytes are uploaded as `u32` words; the dequant kernel reads the
-/// byte stream, dequantizes and writes `f16` in the row-major `[out, in]`
+/// byte stream, dequantizes and writes `f32` in the row-major `[out, in]`
 /// layout the GEMM kernels expect.
 ///
 /// Supported GGML types: F32(0), F16(1), BF16(30), Q8_0(8), and the K-quants
@@ -272,7 +272,7 @@ pub fn dequant(
     #[spirv(global_invocation_id)] global_id: UVec3,
 
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] raw: &[u32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] out: &mut [f16],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] out: &mut [f32],
     #[spirv(push_constant)] params: &Params,
 ) {
     let id = global_id.x as usize;
@@ -286,12 +286,12 @@ pub fn dequant(
     // stored order is column-major ne[0]=in, ne[1]=out
     let flat = c * params.out_rows as usize + r;
 
-    out[id] = decode_elem(raw, params.kind, flat) as f16;
+    out[id] = decode_elem(raw, params.kind, flat);
 }
 
 /// Block-parallel variant of [`dequant`] for the K-quants: one thread per
 /// 256-element superblock. Each thread decodes its block once into registers
-/// and scatters the 256 f16 values to their row-major output positions,
+/// and scatters the 256 f32 values to their row-major output positions,
 /// instead of one thread per element re-decoding the whole block (~256x less
 /// redundant work than the element-parallel kernel).
 ///
@@ -302,7 +302,7 @@ pub fn dequant_blocks(
     #[spirv(global_invocation_id)] global_id: UVec3,
 
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] raw: &[u32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] out: &mut [f16],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] out: &mut [f32],
     #[spirv(push_constant)] params: &Params,
 ) {
     let blk = global_id.x as usize;
@@ -331,26 +331,26 @@ pub fn dequant_blocks(
         if flat < numel {
             let r = flat % out_rows;
             let c = flat / out_rows;
-            out[r * in_cols + c] = y[e] as f16;
+            out[r * in_cols + c] = y[e];
         }
     }
 }
 
 /// Gather and dequantize a single embedding row `[hidden]` (row-major
 /// `[vocab, hidden]`) from raw `u32` bytes. Keeps the embedding table as
-/// compact quantized data instead of resident f16.
+/// compact quantized data instead of resident f32.
 #[spirv(compute(threads(256)))]
 pub fn gather_embed_dequant(
     #[spirv(global_invocation_id)] global_id: UVec3,
 
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] raw: &[u32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] out: &mut [f16],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] out: &mut [f32],
     #[spirv(push_constant)] params: &GatherParams,
 ) {
     let c = global_id.x as usize;
     if c < params.hidden as usize {
         // row-major [vocab, hidden] -> column-major flat index
         let flat = c * params.vocab as usize + params.token as usize;
-        out[c] = decode_elem(raw, params.kind, flat) as f16;
+        out[c] = decode_elem(raw, params.kind, flat);
     }
 }

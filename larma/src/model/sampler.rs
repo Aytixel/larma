@@ -1,4 +1,4 @@
-/// Stochastic sampling from a vector of `f16` logits.
+/// Stochastic sampling from a vector of `f32` logits.
 ///
 /// Supports temperature, top-k and top-p; `temperature == 0.0` selects the
 /// greedy argmax.
@@ -33,7 +33,7 @@ impl Sampler {
         x
     }
 
-    pub fn sample(&mut self, logits: &[f16]) -> u32 {
+    pub fn sample(&mut self, logits: &[f32]) -> u32 {
         let n = logits.len();
         if n == 0 {
             return 0;
@@ -43,7 +43,6 @@ impl Sampler {
             let mut best = 0usize;
             let mut best_v = f32::NEG_INFINITY;
             for (i, &v) in logits.iter().enumerate() {
-                let v = v as f32;
                 if v > best_v {
                     best_v = v;
                     best = i;
@@ -54,7 +53,7 @@ impl Sampler {
 
         let inv_temp = 1.0 / self.temperature;
         let mut idx: Vec<usize> = (0..n).collect();
-        let mut w: Vec<f32> = logits.iter().map(|&v| v as f32 * inv_temp).collect();
+        let mut w: Vec<f32> = logits.iter().map(|&v| v * inv_temp).collect();
 
         if self.top_k > 0 && self.top_k < n {
             idx.sort_unstable_by(|&a, &b| w[b].partial_cmp(&w[a]).unwrap());

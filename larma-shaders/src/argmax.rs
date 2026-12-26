@@ -17,15 +17,15 @@ pub struct Params {
 pub const WORKGROUP_THREADS: usize = 256;
 const SUBGROUP_THREADS: usize = 32;
 
-fn is_better(value: f16, index: u32, best_value: f16, best_index: u32) -> bool {
+fn is_better(value: f32, index: u32, best_value: f32, best_index: u32) -> bool {
     value > best_value || (value == best_value && index < best_index)
 }
 
-fn subgroup_f_argmax(subgroup_size: u32, mut value: f16, mut index: u32) -> (f16, u32) {
+fn subgroup_f_argmax(subgroup_size: u32, mut value: f32, mut index: u32) -> (f32, u32) {
     let mut mask = 1;
 
     while mask < subgroup_size {
-        let other_value = subgroup_shuffle_xor(value as f32, mask) as f16;
+        let other_value = subgroup_shuffle_xor(value, mask);
         let other_index = subgroup_shuffle_xor(index, mask);
 
         if is_better(other_value, other_index, value, index) {
@@ -49,11 +49,11 @@ pub fn argmax_reduce(
     #[spirv(num_subgroups)] num_subgroups: u32,
     #[spirv(subgroup_size)] subgroup_size: u32,
 
-    #[spirv(workgroup)] shared_values: &mut [f16; WORKGROUP_THREADS / SUBGROUP_THREADS],
+    #[spirv(workgroup)] shared_values: &mut [f32; WORKGROUP_THREADS / SUBGROUP_THREADS],
     #[spirv(workgroup)] shared_indexes: &mut [u32; WORKGROUP_THREADS / SUBGROUP_THREADS],
 
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] a: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] partial_values: &mut [f16],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] a: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] partial_values: &mut [f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] partial_indexes: &mut [u32],
     #[spirv(push_constant)] params: &Params,
 ) {
@@ -61,7 +61,7 @@ pub fn argmax_reduce(
     let value = if index < params.cols {
         a[(index + workgroup_id.y * params.cols) as usize]
     } else {
-        f16::NEG_INFINITY
+        f32::NEG_INFINITY
     };
 
     let (best_value, best_index) = subgroup_f_argmax(subgroup_size, value, index);
@@ -82,7 +82,7 @@ pub fn argmax_reduce(
             + workgroup_id.y * params.cols.div_ceil(WORKGROUP_THREADS as u32))
             as usize;
 
-        partial_values[index] = best_value as f16;
+        partial_values[index] = best_value;
         partial_indexes[index] = best_index;
     }
 }
@@ -97,11 +97,11 @@ pub fn argmax_select(
     #[spirv(num_subgroups)] num_subgroups: u32,
     #[spirv(subgroup_size)] subgroup_size: u32,
 
-    #[spirv(workgroup)] shared_values: &mut [f16; WORKGROUP_THREADS / SUBGROUP_THREADS],
+    #[spirv(workgroup)] shared_values: &mut [f32; WORKGROUP_THREADS / SUBGROUP_THREADS],
     #[spirv(workgroup)] shared_indexes: &mut [u32; WORKGROUP_THREADS / SUBGROUP_THREADS],
 
     #[spirv(storage_buffer, descriptor_set = 1, binding = 0)] output: &mut [u32],
-    #[spirv(storage_buffer, descriptor_set = 1, binding = 1)] partial_values: &[f16],
+    #[spirv(storage_buffer, descriptor_set = 1, binding = 1)] partial_values: &[f32],
     #[spirv(storage_buffer, descriptor_set = 1, binding = 2)] partial_indexes: &[u32],
     #[spirv(push_constant)] params: &Params,
 ) {

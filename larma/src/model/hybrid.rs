@@ -19,7 +19,7 @@ use crate::model::{
 use crate::vulkan::{Buffer, Device};
 
 /// LM-head projection chunk size (rows of vocab). Dequant + GEMV are run
-/// chunk-by-chunk against the shared scratch so a ~2GB `vocab × hidden` f16
+/// chunk-by-chunk against the shared scratch so a ~4GB `vocab × hidden` f32
 /// dequant is never materialized.
 const OUT_HEAD_CHUNK: usize = 4096;
 
@@ -132,7 +132,7 @@ impl HybridConfig {
 }
 
 /// A quantized weight held as compact raw bytes (u32 words) plus its GGML
-/// type kind. Dequantized into a transient f16 buffer only when a GEMM needs
+/// type kind. Dequantized into a transient f32 buffer only when a GEMM needs
 /// it, so resident VRAM stays low.
 struct RawW {
     buf: Buffer<u32>,
@@ -178,8 +178,8 @@ struct HybridTransformer<'a> {
     config: HybridConfig,
     base_config: Config,
 
-    attn_norm: Vec<Buffer<f16>>,
-    post_norm: Vec<Buffer<f16>>,
+    attn_norm: Vec<Buffer<f32>>,
+    post_norm: Vec<Buffer<f32>>,
     ffn_gate: Vec<RawW>,
     ffn_up: Vec<RawW>,
     ffn_down: Vec<RawW>,
@@ -189,55 +189,55 @@ struct HybridTransformer<'a> {
     attn_k: Vec<Option<RawW>>,
     attn_v: Vec<Option<RawW>>,
     attn_o: Vec<Option<RawW>>,
-    attn_q_norm: Vec<Option<Buffer<f16>>>,
-    attn_k_norm: Vec<Option<Buffer<f16>>>,
-    kv_k: Vec<Option<Buffer<f16>>>,
-    kv_v: Vec<Option<Buffer<f16>>>,
+    attn_q_norm: Vec<Option<Buffer<f32>>>,
+    attn_k_norm: Vec<Option<Buffer<f32>>>,
+    kv_k: Vec<Option<Buffer<f32>>>,
+    kv_v: Vec<Option<Buffer<f32>>>,
 
     // recurrent (gated delta-net) layers
     wqkv: Vec<Option<RawW>>,
     wgate: Vec<Option<RawW>>,
-    ssm_conv1d: Vec<Option<Buffer<f16>>>,
+    ssm_conv1d: Vec<Option<Buffer<f32>>>,
     ssm_beta: Vec<Option<RawW>>,
     ssm_alpha: Vec<Option<RawW>>,
-    ssm_norm: Vec<Option<Buffer<f16>>>,
+    ssm_norm: Vec<Option<Buffer<f32>>>,
     ssm_out: Vec<Option<RawW>>,
-    ssm_dt_bias: Vec<Option<Buffer<f16>>>,
-    ssm_a: Vec<Option<Buffer<f16>>>,
+    ssm_dt_bias: Vec<Option<Buffer<f32>>>,
+    ssm_a: Vec<Option<Buffer<f32>>>,
 
     // GPU recurrent state
-    conv_hist: Vec<Option<Buffer<f16>>>,
+    conv_hist: Vec<Option<Buffer<f32>>>,
     conv_count: Vec<Option<Buffer<u32>>>,
-    ssm_state: Vec<Option<Buffer<f16>>>,
+    ssm_state: Vec<Option<Buffer<f32>>>,
 
-    output_norm: Buffer<f16>,
+    output_norm: Buffer<f32>,
     output_head: RawW,
     emb_raw: Buffer<u32>,
     emb_kind: u32,
 
     // reusable GPU workspace buffers (allocated once at build time)
-    gate: Buffer<f16>,
-    up: Buffer<f16>,
-    down: Buffer<f16>,
-    dequant_scratch: Buffer<f16>,
-    q_combined: Buffer<f16>,
-    k_buf: Buffer<f16>,
-    v_buf: Buffer<f16>,
-    q_buf: Buffer<f16>,
-    gate_buf: Buffer<f16>,
-    attn_out: Buffer<f16>,
-    gated: Buffer<f16>,
+    gate: Buffer<f32>,
+    up: Buffer<f32>,
+    down: Buffer<f32>,
+    dequant_scratch: Buffer<f32>,
+    q_combined: Buffer<f32>,
+    k_buf: Buffer<f32>,
+    v_buf: Buffer<f32>,
+    q_buf: Buffer<f32>,
+    gate_buf: Buffer<f32>,
+    attn_out: Buffer<f32>,
+    gated: Buffer<f32>,
     // delta-net workspace
-    qkv_buf: Buffer<f16>,
-    z_buf: Buffer<f16>,
-    alpha_buf: Buffer<f16>,
-    beta_buf: Buffer<f16>,
-    conv_out_buf: Buffer<f16>,
-    result_buf: Buffer<f16>,
-    x: Buffer<f16>,
+    qkv_buf: Buffer<f32>,
+    z_buf: Buffer<f32>,
+    alpha_buf: Buffer<f32>,
+    beta_buf: Buffer<f32>,
+    conv_out_buf: Buffer<f32>,
+    result_buf: Buffer<f32>,
+    x: Buffer<f32>,
     /// Reusable chunk buffer for the LM-head projection (avoids dequantizing
-    /// the full `vocab × hidden` output head — ~2GB f16 — at once).
-    logits_chunk: Buffer<f16>,
+    /// the full `vocab × hidden` output head — ~4GB f32 — at once).
+    logits_chunk: Buffer<f32>,
 }
 
 impl<'a> HybridTransformer<'a> {
@@ -300,21 +300,21 @@ impl<'a> HybridTransformer<'a> {
             }
             let len = t.shape.iter().product::<u64>() as usize;
             let buf = device.upload_to_gpu::<u32>(&raw)?;
-            let mut tmp = device.create_device_buffer::<f16>(len)?;
+            let mut tmp = device.create_device_buffer::<f32>(len)?;
             device.dequant(&buf, t.kind, len as u32, 1, &mut tmp)?;
-            let f16v = device.download(&tmp)?;
-            Ok(f16v.iter().map(|&v| v as f32).collect())
+            let f32v = device.download(&tmp)?;
+            Ok(f32v)
         };
         // conv1d weight: [d_conv, conv_channels] row-major. The GPU dequant
         // produces [channels, d_conv]; transpose here.
-        let load_conv = |name: &str, d_conv: usize, channels: usize| -> Result<Buffer<f16>> {
+        let load_conv = |name: &str, d_conv: usize, channels: usize| -> Result<Buffer<f32>> {
             let t = find_tensor(model, name).with_context(|| format!("tensor {name} missing"))?;
             let raw = read_tensor_raw(path, model, t)?;
             let buf = device.upload_to_gpu::<u32>(&raw)?;
-            let mut tmp = device.create_device_buffer::<f16>(channels * d_conv)?;
+            let mut tmp = device.create_device_buffer::<f32>(channels * d_conv)?;
             device.dequant(&buf, t.kind, channels as u32, d_conv as u32, &mut tmp)?;
             let sl = device.download(&tmp)?;
-            let mut w = vec![0.0f16; d_conv * channels];
+            let mut w = vec![0.0f32; d_conv * channels];
             for c in 0..channels {
                 for j in 0..d_conv {
                     w[j * channels + c] = sl[c * d_conv + j];
@@ -322,12 +322,11 @@ impl<'a> HybridTransformer<'a> {
             }
             device.buffer_from_slice(&w)
         };
-        // Learned norms used by the GPU RMSNorm kernels are stored as `f16` GPU
-        // buffers; norms used by the host delta-net stay as `Vec<f32>`.
-        let load_norm_gpu = |name: &str| -> Result<Buffer<f16>> {
+        // Learned norms used by the GPU RMSNorm kernels are stored as `f32`
+        // GPU buffers; norms used by the host delta-net stay as `Vec<f32>`.
+        let load_norm_gpu = |name: &str| -> Result<Buffer<f32>> {
             let v = load_f32(name)?;
-            let f16v: Vec<f16> = v.iter().map(|&x| x as f16).collect();
-            device.buffer_from_slice(&f16v)
+            device.buffer_from_slice(&v)
         };
 
         let mut attn_norm = Vec::with_capacity(config.n_layer);
@@ -416,10 +415,10 @@ impl<'a> HybridTransformer<'a> {
                 // GPU-resident conv history (ring of `d_conv - 1` vectors) and
                 // SSM state, both zero-initialized.
                 conv_hist.push(Some(
-                    device.create_buffer::<f16>((config.d_conv - 1) * config.conv_channels)?,
+                    device.create_buffer::<f32>((config.d_conv - 1) * config.conv_channels)?,
                 ));
                 conv_count.push(Some(device.create_buffer::<u32>(1)?));
-                ssm_state.push(Some(device.create_buffer::<f16>(
+                ssm_state.push(Some(device.create_buffer::<f32>(
                     config.head_v_dim * config.head_v_dim * config.num_v_heads,
                 )?));
 
@@ -532,7 +531,7 @@ impl<'a> HybridTransformer<'a> {
         let down = device.create_buffer(hidden)?;
         // Dequant scratch stays device-local (it is both the dequant sink and
         // the GEMM matrix source, so both kernels read it from VRAM).
-        let dequant_scratch = device.create_device_buffer::<f16>(max_dequant)?;
+        let dequant_scratch = device.create_device_buffer::<f32>(max_dequant)?;
         let q_combined = device.create_buffer(n_headkhd * 2)?;
         let k_buf = device.create_buffer(n_kvkhd)?;
         let v_buf = device.create_buffer(n_kvkhd)?;
@@ -608,12 +607,12 @@ impl<'a> HybridTransformer<'a> {
     /// Associated (not `&self`) so callers can borrow scratch buffers disjointly.
     fn gemv_raw_into(
         device: &Device,
-        dequant_scratch: &mut Buffer<f16>,
+        dequant_scratch: &mut Buffer<f32>,
         raw: &RawW,
         rows: usize,
         cols: usize,
-        x: &Buffer<f16>,
-        out: &mut Buffer<f16>,
+        x: &Buffer<f32>,
+        out: &mut Buffer<f32>,
     ) -> Result<()> {
         device.dequant(
             &raw.buf,
@@ -631,7 +630,7 @@ impl<'a> HybridTransformer<'a> {
 
     /// Run the recurrent (gated delta-net) layer entirely on the GPU.
     #[allow(non_snake_case)]
-    fn linear_attention(&mut self, il: usize, norm: &Buffer<f16>) -> Result<Vec<f32>> {
+    fn linear_attention(&mut self, il: usize, norm: &Buffer<f32>) -> Result<Vec<f32>> {
         let config = &self.config;
         let h_v = config.num_v_heads;
         let h_k = config.num_k_heads;
@@ -710,18 +709,13 @@ impl<'a> HybridTransformer<'a> {
             &delta_params,
         )?;
 
-        Ok(self
-            .device
-            .download(&self.result_buf)?
-            .iter()
-            .map(|&v| v as f32)
-            .collect())
+        Ok(self.device.download(&self.result_buf)?)
     }
 
     /// Run a full-attention layer entirely on the GPU: projections, fused QK
     /// RMSNorm+RoPE, attention, sigmoid gating, and the output projection.
     #[allow(non_snake_case)]
-    fn full_attention(&mut self, il: usize, pos: u32, norm: &Buffer<f16>) -> Result<Vec<f32>> {
+    fn full_attention(&mut self, il: usize, pos: u32, norm: &Buffer<f32>) -> Result<Vec<f32>> {
         let config = &self.config;
         let n_hhd = config.n_head * config.head_dim;
         let n_kvkhd = config.n_head_kv * config.head_dim;
@@ -775,14 +769,14 @@ impl<'a> HybridTransformer<'a> {
         // append this token's K/V to the layer's cache
         {
             let base = pos as usize * n_kvkhd;
-            self.device.copy_f16_region(
+            self.device.copy_f32_region(
                 &self.k_buf,
                 0,
                 self.kv_k[il].as_mut().unwrap(),
                 base,
                 n_kvkhd,
             )?;
-            self.device.copy_f16_region(
+            self.device.copy_f32_region(
                 &self.v_buf,
                 0,
                 self.kv_v[il].as_mut().unwrap(),
@@ -823,17 +817,11 @@ impl<'a> HybridTransformer<'a> {
             &self.gated,
             &mut self.down,
         )?;
-        Ok(self
-            .device
-            .download(&self.down)?
-            .iter()
-            .map(|&v| v as f32)
-            .collect())
+        Ok(self.device.download(&self.down)?)
     }
 
-    fn buf_from_f32(&self, v: &[f32]) -> Result<Buffer<f16>> {
-        let b: Vec<f16> = v.iter().map(|&x| x as f16).collect();
-        self.device.buffer_from_slice(&b)
+    fn buf_from_f32(&self, v: &[f32]) -> Result<Buffer<f32>> {
+        self.device.buffer_from_slice(v)
     }
 }
 
@@ -842,7 +830,7 @@ impl<'a> Model for HybridTransformer<'a> {
         &self.base_config
     }
 
-    fn forward_token(&mut self, token: u32, pos: u32) -> Result<Vec<f16>> {
+    fn forward_token(&mut self, token: u32, pos: u32) -> Result<Vec<f32>> {
         let config = self.config.clone();
         ensure!(
             (pos as usize) < config.kv_cap,

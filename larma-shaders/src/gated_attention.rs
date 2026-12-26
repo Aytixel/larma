@@ -21,15 +21,15 @@ pub struct Params {
 pub fn gated_attention(
     #[spirv(global_invocation_id)] global_id: UVec3,
 
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] attn: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] gate: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] out: &mut [f16],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] attn: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] gate: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] out: &mut [f32],
     #[spirv(push_constant)] params: &Params,
 ) {
     let i = global_id.x as usize;
     if i < params.n as usize {
-        let g = gate[i] as f32;
+        let g = gate[i];
         let sg = 1.0 / (1.0 + (-g).exp());
-        out[i] = (attn[i] as f32 * sg) as f16;
+        out[i] = attn[i] * sg;
     }
 }

@@ -1,5 +1,3 @@
-#![feature(f16)]
-
 mod model;
 mod vulkan;
 

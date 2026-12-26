@@ -293,13 +293,13 @@ impl Device {
         Ok(())
     }
 
-    /// Copy a range of `f16` elements within/across device-local buffers
+    /// Copy a range of `f32` elements within/across device-local buffers
     /// (e.g. appending a token's K/V to the KV cache).
-    pub fn copy_f16_region(
+    pub fn copy_f32_region(
         &self,
-        src: &Buffer<f16>,
+        src: &Buffer<f32>,
         src_offset: usize,
-        dst: &mut Buffer<f16>,
+        dst: &mut Buffer<f32>,
         dst_offset: usize,
         count: usize,
     ) -> anyhow::Result<()> {
@@ -310,9 +310,9 @@ impl Device {
                 src.handle(),
                 dst.handle(),
                 &[vk::BufferCopy {
-                    src_offset: (src_offset * 2) as u64,
-                    dst_offset: (dst_offset * 2) as u64,
-                    size: (count * 2) as u64,
+                    src_offset: (src_offset * 4) as u64,
+                    dst_offset: (dst_offset * 4) as u64,
+                    size: (count * 4) as u64,
                 }],
             );
         }
@@ -321,7 +321,7 @@ impl Device {
         Ok(())
     }
 
-    fn x_inplace_operation(&self, kernel_name: &str, x: &mut Buffer<f16>) -> anyhow::Result<()> {
+    fn x_inplace_operation(&self, kernel_name: &str, x: &mut Buffer<f32>) -> anyhow::Result<()> {
         let n = x.len() as u32;
         let groups = n.div_ceil(256);
         log::debug!("{kernel_name}: n={n}");
@@ -342,8 +342,8 @@ impl Device {
     fn x_y_inplace_operation(
         &self,
         kernel_name: &str,
-        x: &mut Buffer<f16>,
-        y: &Buffer<f16>,
+        x: &mut Buffer<f32>,
+        y: &Buffer<f32>,
     ) -> anyhow::Result<()> {
         ensure!(
             !x.is_empty(),
@@ -368,18 +368,18 @@ impl Device {
         Ok(())
     }
 
-    pub fn add(&self, x: &mut Buffer<f16>, y: &Buffer<f16>) -> anyhow::Result<()> {
+    pub fn add(&self, x: &mut Buffer<f32>, y: &Buffer<f32>) -> anyhow::Result<()> {
         self.x_y_inplace_operation("add", x, y)
     }
 
-    pub fn mul(&self, x: &mut Buffer<f16>, y: &Buffer<f16>) -> anyhow::Result<()> {
+    pub fn mul(&self, x: &mut Buffer<f32>, y: &Buffer<f32>) -> anyhow::Result<()> {
         self.x_y_inplace_operation("mul", x, y)
     }
 
     pub fn rms_norm(
         &self,
-        x: &Buffer<f16>,
-        out: &mut Buffer<f16>,
+        x: &Buffer<f32>,
+        out: &mut Buffer<f32>,
         epsilon: f32,
     ) -> anyhow::Result<()> {
         ensure!(!x.is_empty(), "rms_norm requires at least one element");
@@ -388,7 +388,7 @@ impl Device {
             epsilon,
         };
         let groups = x.len().div_ceil(rms_norm::WORKGROUP_THREADS);
-        let mut partials = self.create_device_buffer::<f16>(groups)?;
+        let mut partials = self.create_device_buffer::<f32>(groups)?;
         log::debug!("rms_norm: params={params:?}");
         let [reduce_pipeline, normalize_pipeline] = self.create_compute_pipelines(
             &self.layouts.rms_norm,
@@ -412,9 +412,9 @@ impl Device {
     /// Reuses the `rms_norm_reduce` pass; only the normalize stage differs.
     pub fn rms_norm_weighted(
         &self,
-        x: &Buffer<f16>,
-        w: &Buffer<f16>,
-        out: &mut Buffer<f16>,
+        x: &Buffer<f32>,
+        w: &Buffer<f32>,
+        out: &mut Buffer<f32>,
         epsilon: f32,
     ) -> anyhow::Result<()> {
         log::debug!("rms_norm_weighted: n={}", x.len());
@@ -423,15 +423,15 @@ impl Device {
         Ok(())
     }
 
-    pub fn sigmoid(&self, x: &mut Buffer<f16>) -> anyhow::Result<()> {
+    pub fn sigmoid(&self, x: &mut Buffer<f32>) -> anyhow::Result<()> {
         self.x_inplace_operation("sigmoid", x)
     }
 
-    pub fn silu(&self, x: &mut Buffer<f16>) -> anyhow::Result<()> {
+    pub fn silu(&self, x: &mut Buffer<f32>) -> anyhow::Result<()> {
         self.x_inplace_operation("silu", x)
     }
 
-    pub fn rope(&self, x: &mut Buffer<f16>, params: &rope::Params) -> anyhow::Result<()> {
+    pub fn rope(&self, x: &mut Buffer<f32>, params: &rope::Params) -> anyhow::Result<()> {
         let groups = x.len().div_ceil(256) as u32;
         log::debug!("rope: params={params:?}");
         let [pipeline] = self.create_compute_pipelines(&self.layouts.rope, [c"rope::rope"])?;
@@ -445,10 +445,10 @@ impl Device {
 
     pub fn attention(
         &self,
-        q: &Buffer<f16>,
-        k: &Buffer<f16>,
-        v: &Buffer<f16>,
-        out: &mut Buffer<f16>,
+        q: &Buffer<f32>,
+        k: &Buffer<f32>,
+        v: &Buffer<f32>,
+        out: &mut Buffer<f32>,
         params: &attention::Params,
     ) -> anyhow::Result<()> {
         log::debug!("attention: params={params:?}");
@@ -470,12 +470,12 @@ impl Device {
     #[allow(clippy::too_many_arguments)]
     pub fn qk_norm_rope(
         &self,
-        q_combined: &Buffer<f16>,
-        q_norm_w: &Buffer<f16>,
-        k: &mut Buffer<f16>,
-        k_norm_w: &Buffer<f16>,
-        q: &mut Buffer<f16>,
-        gate: &mut Buffer<f16>,
+        q_combined: &Buffer<f32>,
+        q_norm_w: &Buffer<f32>,
+        k: &mut Buffer<f32>,
+        k_norm_w: &Buffer<f32>,
+        q: &mut Buffer<f32>,
+        gate: &mut Buffer<f32>,
         params: &qk_rope::Params,
     ) -> anyhow::Result<()> {
         log::debug!("qk_norm_rope: params={params:?}");
@@ -502,9 +502,9 @@ impl Device {
     /// `out[i] = attn[i] * sigmoid(gate[i])`.
     pub fn gated_attention(
         &self,
-        attn: &Buffer<f16>,
-        gate: &Buffer<f16>,
-        out: &mut Buffer<f16>,
+        attn: &Buffer<f32>,
+        gate: &Buffer<f32>,
+        out: &mut Buffer<f32>,
         n: u32,
     ) -> anyhow::Result<()> {
         let params = gated_attention::Params { n };
@@ -527,10 +527,10 @@ impl Device {
     /// Copy one token's embedding row from `emb` into `out` (`[hidden]`).
     pub fn gather_embed(
         &self,
-        emb: &Buffer<f16>,
+        emb: &Buffer<f32>,
         token: u32,
         hidden: u32,
-        out: &mut Buffer<f16>,
+        out: &mut Buffer<f32>,
     ) -> anyhow::Result<()> {
         let params = gather::Params { token, hidden };
         let [pipeline] =
@@ -555,7 +555,7 @@ impl Device {
         token: u32,
         hidden: u32,
         vocab: u32,
-        out: &mut Buffer<f16>,
+        out: &mut Buffer<f32>,
     ) -> anyhow::Result<()> {
         let params = dequant::GatherParams {
             token,
@@ -592,7 +592,7 @@ impl Device {
         kind: u32,
         out_rows: u32,
         in_cols: u32,
-        dst: &mut Buffer<f16>,
+        dst: &mut Buffer<f32>,
     ) -> anyhow::Result<()> {
         let numel = out_rows as usize * in_cols as usize;
         anyhow::ensure!(dst.len() >= numel, "dequant scratch too small");
@@ -655,11 +655,11 @@ impl Device {
     /// `output` buffer (`[rows]`), reused across calls to avoid allocation churn.
     pub fn matmul_gemv(
         &self,
-        a: &Buffer<f16>,
-        x: &Buffer<f16>,
+        a: &Buffer<f32>,
+        x: &Buffer<f32>,
         rows: u32,
         cols: u32,
-        output: &mut Buffer<f16>,
+        output: &mut Buffer<f32>,
     ) -> anyhow::Result<()> {
         ensure!(
             a.len() >= rows as usize * cols as usize
@@ -688,12 +688,12 @@ impl Device {
     /// buffer (`[rows_m * cols_n]`), reused across calls to avoid allocation churn.
     pub fn matmul_gemm(
         &self,
-        a: &Buffer<f16>,
-        b: &Buffer<f16>,
+        a: &Buffer<f32>,
+        b: &Buffer<f32>,
         rows_m: u32,
         cols_k: u32,
         cols_n: u32,
-        output: &mut Buffer<f16>,
+        output: &mut Buffer<f32>,
     ) -> anyhow::Result<()> {
         ensure!(
             a.len() >= rows_m as usize * cols_k as usize
@@ -728,11 +728,11 @@ impl Device {
     /// valid count. Then compute `conv_out = silu(conv(window))` from the layer's history.
     pub fn conv1d(
         &self,
-        qkv: &Buffer<f16>,
-        w: &Buffer<f16>,
-        hist: &mut Buffer<f16>,
+        qkv: &Buffer<f32>,
+        w: &Buffer<f32>,
+        hist: &mut Buffer<f32>,
         count: &mut Buffer<u32>,
-        out: &mut Buffer<f16>,
+        out: &mut Buffer<f32>,
         params: &conv1d::ConvParams,
     ) -> anyhow::Result<()> {
         let [update_pipeline, compute_pipeline] = self.create_compute_pipelines(
@@ -756,15 +756,15 @@ impl Device {
     #[allow(clippy::too_many_arguments)]
     pub fn delta_net(
         &self,
-        conv_out: &Buffer<f16>,
-        state: &mut Buffer<f16>,
-        z: &Buffer<f16>,
-        ssm_norm: &Buffer<f16>,
-        alpha: &Buffer<f16>,
-        beta_raw: &Buffer<f16>,
-        dt_bias: &Buffer<f16>,
-        a: &Buffer<f16>,
-        out: &mut Buffer<f16>,
+        conv_out: &Buffer<f32>,
+        state: &mut Buffer<f32>,
+        z: &Buffer<f32>,
+        ssm_norm: &Buffer<f32>,
+        alpha: &Buffer<f32>,
+        beta_raw: &Buffer<f32>,
+        dt_bias: &Buffer<f32>,
+        a: &Buffer<f32>,
+        out: &mut Buffer<f32>,
         params: &delta_net::DeltaParams,
     ) -> anyhow::Result<()> {
         log::debug!("delta_net: params={params:?}");
@@ -791,7 +791,7 @@ impl Device {
         Ok(())
     }
 
-    pub fn argmax(&self, x: &Buffer<f16>, rows: u32, cols: u32) -> anyhow::Result<Buffer<u32>> {
+    pub fn argmax(&self, x: &Buffer<f32>, rows: u32, cols: u32) -> anyhow::Result<Buffer<u32>> {
         ensure!(
             x.len() >= rows as usize * cols as usize,
             "argmax buffer size mismatch: x={} rows={rows} cols={cols}",
@@ -800,7 +800,7 @@ impl Device {
         let params = argmax::Params { rows, cols };
         let cols_groups = cols.div_ceil(argmax::WORKGROUP_THREADS as u32);
         let output = self.create_buffer(rows as usize)?;
-        let partial_values = self.create_device_buffer::<f16>((cols_groups * rows) as usize)?;
+        let partial_values = self.create_device_buffer::<f32>((cols_groups * rows) as usize)?;
         let partial_indexes = self.create_device_buffer::<u32>((cols_groups * rows) as usize)?;
         log::debug!("argmax: params={params:?}");
         let [reduce_pipeline, select_pipeline] = self.create_compute_pipelines(
@@ -924,7 +924,7 @@ impl Layouts {
 
 layout! {
     struct XInplaceOperation<const n: u32> {
-        x: Buffer<f16>
+        x: Buffer<f32>
     },
     set = [
         [x]
@@ -932,8 +932,8 @@ layout! {
 }
 layout! {
     struct XYInplaceOperatrion<const n: u32> {
-        x: Buffer<f16>,
-        y: Buffer<f16>
+        x: Buffer<f32>,
+        y: Buffer<f32>
     },
     set = [
         [x, y]
@@ -941,9 +941,9 @@ layout! {
 }
 layout! {
     struct RmsNormLayout<const params: rms_norm::Params> {
-        x: Buffer<f16>,
-        out: Buffer<f16>,
-        partials: Buffer<f16>
+        x: Buffer<f32>,
+        out: Buffer<f32>,
+        partials: Buffer<f32>
     },
     set = [
         [x, partials],
@@ -952,12 +952,12 @@ layout! {
 }
 layout! {
     struct QkRopeLayout<const params: qk_rope::Params> {
-        q_combined: Buffer<f16>,
-        q_norm_w: Buffer<f16>,
-        k: Buffer<f16>,
-        k_norm_w: Buffer<f16>,
-        q: Buffer<f16>,
-        gate: Buffer<f16>
+        q_combined: Buffer<f32>,
+        q_norm_w: Buffer<f32>,
+        k: Buffer<f32>,
+        k_norm_w: Buffer<f32>,
+        q: Buffer<f32>,
+        gate: Buffer<f32>
     },
     set = [
         [q_combined, q_norm_w, k, k_norm_w, q, gate]
@@ -965,9 +965,9 @@ layout! {
 }
 layout! {
     struct GatedAttentionLayout<const params: gated_attention::Params> {
-        attn: Buffer<f16>,
-        gate: Buffer<f16>,
-        out: Buffer<f16>
+        attn: Buffer<f32>,
+        gate: Buffer<f32>,
+        out: Buffer<f32>
     },
     set = [
         [attn, gate, out]
@@ -975,9 +975,9 @@ layout! {
 }
 layout! {
     struct MatmulGemvLayout<const params: matmul_gemv::Params> {
-        a: Buffer<f16>,
-        x: Buffer<f16>,
-        output: Buffer<f16>
+        a: Buffer<f32>,
+        x: Buffer<f32>,
+        output: Buffer<f32>
     },
     set = [
         [a, x, output]
@@ -985,9 +985,9 @@ layout! {
 }
 layout! {
     struct MatmulGemmLayout<const params: matmul_gemm::Params> {
-        a: Buffer<f16>,
-        b: Buffer<f16>,
-        output: Buffer<f16>
+        a: Buffer<f32>,
+        b: Buffer<f32>,
+        output: Buffer<f32>
     },
     set = [
         [a, b, output]
@@ -995,9 +995,9 @@ layout! {
 }
 layout! {
     struct ArgmaxLayout<const params: argmax::Params> {
-        x: Buffer<f16>,
+        x: Buffer<f32>,
         output: Buffer<u32>,
-        partial_values: Buffer<f16>,
+        partial_values: Buffer<f32>,
         partial_indexes: Buffer<u32>
     },
     set = [
@@ -1007,7 +1007,7 @@ layout! {
 }
 layout! {
     struct RopeLayout<const params: rope::Params> {
-        x: Buffer<f16>
+        x: Buffer<f32>
     },
     set = [
         [x]
@@ -1015,10 +1015,10 @@ layout! {
 }
 layout! {
     struct AttentionLayout<const params: attention::Params> {
-        q: Buffer<f16>,
-        k: Buffer<f16>,
-        v: Buffer<f16>,
-        out: Buffer<f16>
+        q: Buffer<f32>,
+        k: Buffer<f32>,
+        v: Buffer<f32>,
+        out: Buffer<f32>
     },
     set = [
         [q, k, v, out]
@@ -1026,11 +1026,11 @@ layout! {
 }
 layout! {
     struct Conv1dLayout<const params: conv1d::ConvParams> {
-        qkv: Buffer<f16>,
-        w: Buffer<f16>,
-        hist: Buffer<f16>,
+        qkv: Buffer<f32>,
+        w: Buffer<f32>,
+        hist: Buffer<f32>,
         count: Buffer<u32>,
-        out: Buffer<f16>
+        out: Buffer<f32>
     },
     set = [
         [qkv, hist, count],
@@ -1039,15 +1039,15 @@ layout! {
 }
 layout! {
     struct DeltaNetLayout<const params: delta_net::DeltaParams> {
-        conv_out: Buffer<f16>,
-        state: Buffer<f16>,
-        z: Buffer<f16>,
-        ssm_norm: Buffer<f16>,
-        alpha: Buffer<f16>,
-        beta_raw: Buffer<f16>,
-        dt_bias: Buffer<f16>,
-        a: Buffer<f16>,
-        out: Buffer<f16>
+        conv_out: Buffer<f32>,
+        state: Buffer<f32>,
+        z: Buffer<f32>,
+        ssm_norm: Buffer<f32>,
+        alpha: Buffer<f32>,
+        beta_raw: Buffer<f32>,
+        dt_bias: Buffer<f32>,
+        a: Buffer<f32>,
+        out: Buffer<f32>
     },
     set = [
         [conv_out, state, z, ssm_norm, alpha, beta_raw, dt_bias, a, out]
@@ -1056,7 +1056,7 @@ layout! {
 layout! {
     struct DequantLayout<const params: dequant::Params> {
         raw: Buffer<u32>,
-        out: Buffer<f16>
+        out: Buffer<f32>
     },
     set = [
         [raw, out]
@@ -1064,8 +1064,8 @@ layout! {
 }
 layout! {
     struct GatherLayout<const params: gather::Params> {
-        emb: Buffer<f16>,
-        out: Buffer<f16>
+        emb: Buffer<f32>,
+        out: Buffer<f32>
     },
     set = [
         [emb, out]
@@ -1074,7 +1074,7 @@ layout! {
 layout! {
     struct GatherDequantLayout<const params: dequant::GatherParams> {
         raw: Buffer<u32>,
-        out: Buffer<f16>
+        out: Buffer<f32>
     },
     set = [
         [raw, out]

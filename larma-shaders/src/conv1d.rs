@@ -26,8 +26,8 @@ pub fn conv1d_update(
     #[spirv(workgroup_id)] workgroup_id: UVec3,
     #[spirv(global_invocation_id)] global_id: UVec3,
 
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] qkv: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] hist: &mut [f16],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] qkv: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] hist: &mut [f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] count: &mut [u32],
     #[spirv(push_constant)] params: &ConvParams,
 ) {
@@ -59,10 +59,10 @@ pub fn conv1d_update(
 pub fn conv1d_compute(
     #[spirv(global_invocation_id)] global_id: UVec3,
 
-    #[spirv(storage_buffer, descriptor_set = 1, binding = 0)] w: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 1, binding = 1)] hist: &[f16],
+    #[spirv(storage_buffer, descriptor_set = 1, binding = 0)] w: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 1, binding = 1)] hist: &[f32],
     #[spirv(storage_buffer, descriptor_set = 1, binding = 2)] count: &[u32],
-    #[spirv(storage_buffer, descriptor_set = 1, binding = 3)] out: &mut [f16],
+    #[spirv(storage_buffer, descriptor_set = 1, binding = 3)] out: &mut [f32],
     #[spirv(push_constant)] params: &ConvParams,
 ) {
     let c = global_id.x as usize;
@@ -77,13 +77,13 @@ pub fn conv1d_compute(
     for j in 0..dc {
         let idx = j as i32 - (dc as i32 - valid);
         let val = if idx >= 0 {
-            hist[idx as usize * ch + c] as f32
+            hist[idx as usize * ch + c]
         } else {
             0.0
         };
-        acc += w[j * ch + c] as f32 * val;
+        acc += w[j * ch + c] * val;
     }
 
     let si = acc / (1.0 + (-acc).exp());
-    out[c] = si as f16;
+    out[c] = si;
 }

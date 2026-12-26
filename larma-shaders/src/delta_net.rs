@@ -33,15 +33,15 @@ pub fn delta_net(
     #[spirv(workgroup_id)] workgroup_id: UVec3,
     #[spirv(local_invocation_id)] local_id: UVec3,
 
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] conv_out: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] state: &mut [f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] z: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] ssm_norm: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] alpha: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] beta_raw: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] dt_bias: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] a: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] out: &mut [f16],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] conv_out: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] state: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] z: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] ssm_norm: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] alpha: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] beta_raw: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] dt_bias: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] a: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] out: &mut [f32],
     #[spirv(push_constant)] params: &DeltaParams,
 ) {
     if local_id.x != 0 {
@@ -61,21 +61,21 @@ pub fn delta_net(
     let mut sq_q = 0.0f32;
     let mut sq_k = 0.0f32;
     for i in 0..s {
-        let q = conv_out[ih_s + i] as f32;
-        let k = conv_out[key_dim + ih_s + i] as f32;
+        let q = conv_out[ih_s + i];
+        let k = conv_out[key_dim + ih_s + i];
         sq_q += q * q;
         sq_k += k * k;
     }
     let nq = (sq_q + params.epsilon).sqrt();
     let nk = (sq_k + params.epsilon).sqrt();
 
-    let g = softplus_f(alpha[hv] as f32 + dt_bias[hv] as f32) * a[hv] as f32;
+    let g = softplus_f(alpha[hv] + dt_bias[hv]) * a[hv];
     let expg = g.exp();
-    let b = 1.0 / (1.0 + (-beta_raw[hv] as f32).exp());
+    let b = 1.0 / (1.0 + (-beta_raw[hv]).exp());
 
     // decay state
     for e in 0..s * s {
-        state[base + e] = (state[base + e] as f32 * expg) as f16;
+        state[base + e] *= expg;
     }
 
     let scale = 1.0 / (s as f32).sqrt();
@@ -84,14 +84,14 @@ pub fn delta_net(
     for j in 0..s {
         let mut sum = 0.0f32;
         for i in 0..s {
-            let ki = conv_out[key_dim + ih_s + i] as f32 / nk;
-            sum += state[base + j * s + i] as f32 * ki;
+            let ki = conv_out[key_dim + ih_s + i] / nk;
+            sum += state[base + j * s + i] * ki;
         }
-        let vj = conv_out[2 * key_dim + hv_s + j] as f32;
+        let vj = conv_out[2 * key_dim + hv_s + j];
         let dj = (vj - sum) * b;
         for i in 0..s {
-            let ki = conv_out[key_dim + ih_s + i] as f32 / nk;
-            state[base + j * s + i] = (state[base + j * s + i] as f32 + dj * ki) as f16;
+            let ki = conv_out[key_dim + ih_s + i] / nk;
+            state[base + j * s + i] += dj * ki;
         }
     }
 
@@ -100,18 +100,18 @@ pub fn delta_net(
     for j in 0..s {
         let mut sum = 0.0f32;
         for i in 0..s {
-            let qi = conv_out[ih_s + i] as f32 / nq;
-            sum += state[base + j * s + i] as f32 * qi;
+            let qi = conv_out[ih_s + i] / nq;
+            sum += state[base + j * s + i] * qi;
         }
-        out[hv_s + j] = (sum * scale) as f16;
-        let o = out[hv_s + j] as f32;
+        out[hv_s + j] = sum * scale;
+        let o = out[hv_s + j];
         sq += o * o;
     }
     let rms = (sq / s as f32 + params.epsilon).sqrt();
     for j in 0..s {
-        let o = out[hv_s + j] as f32;
-        let zi = z[hv_s + j] as f32;
+        let o = out[hv_s + j];
+        let zi = z[hv_s + j];
         let zi_silu = zi / (1.0 + (-zi).exp());
-        out[hv_s + j] = ((o / rms) * ssm_norm[j] as f32 * zi_silu) as f16;
+        out[hv_s + j] = (o / rms) * ssm_norm[j] * zi_silu;
     }
 }

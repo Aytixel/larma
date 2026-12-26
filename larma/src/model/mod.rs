@@ -30,7 +30,7 @@ pub trait Model {
     ///
     /// Positions must be visited in strictly increasing order (this is an
     /// autoregressive cache).
-    fn forward_token(&mut self, token: u32, pos: u32) -> Result<Vec<f16>>;
+    fn forward_token(&mut self, token: u32, pos: u32) -> Result<Vec<f32>>;
 }
 
 /// Factory for a concrete architecture. Register instances on a [`Registry`]

@@ -16,16 +16,16 @@ pub fn matmul_gemv(
     #[spirv(workgroup_id)] workgroup_id: UVec3,
     #[spirv(local_invocation_index)] local_index: u32,
 
-    #[spirv(workgroup)] shared_x: &mut [f16; TILE as usize],
+    #[spirv(workgroup)] shared_x: &mut [f32; TILE as usize],
 
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] a: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] x: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] output: &mut [f16],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] a: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] x: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] output: &mut [f32],
     #[spirv(push_constant)] params: &Params,
 ) {
     let row = workgroup_id.x * WORKGROUP_THREADS + local_index;
 
-    let mut acc = 0.0f16;
+    let mut acc = 0.0f32;
 
     for tile in 0..(params.cols + TILE - 1) / TILE {
         let col = tile * TILE + local_index;

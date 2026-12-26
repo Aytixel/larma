@@ -1,7 +1,8 @@
 use bytemuck::{Pod, Zeroable};
+use glam::UVec3;
 #[cfg(target_arch = "spirv")]
 use spirv_std::num_traits::real::Real;
-use spirv_std::{arch::workgroup_memory_barrier_with_group_sync, glam::UVec3, spirv};
+use spirv_std::{arch::workgroup_memory_barrier_with_group_sync, spirv};
 
 pub const WORKGROUP_THREADS: usize = 256;
 
@@ -23,7 +24,7 @@ pub struct Params {
 
 /// Fused attention over a single query token and the KV cache of one layer.
 ///
-/// Buffer layouts (all `f16`):
+/// Buffer layouts (all `f32`):
 /// - `q`:  `[n_head * head_dim]` (post-RoPE)
 /// - `k`:  `[kv_cap * n_head_kv * head_dim]`
 /// - `v`:  `[kv_cap * n_head_kv * head_dim]`
@@ -43,10 +44,10 @@ pub fn attention(
     #[spirv(workgroup)] m_sh: &mut f32,
     #[spirv(workgroup)] l_sh: &mut f32,
 
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] q: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] k: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] v: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] out: &mut [f16],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] q: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] k: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] v: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] out: &mut [f32],
     #[spirv(push_constant)] params: &Params,
 ) {
     let tid = local_id.x as usize;
@@ -56,7 +57,7 @@ pub fn attention(
     let g = h * params.n_head_kv as usize / params.n_head as usize;
 
     if tid < head_dim {
-        q_sh[tid] = q[h * head_dim + tid] as f32;
+        q_sh[tid] = q[h * head_dim + tid];
         acc_sh[tid] = 0.0;
     }
 
@@ -73,7 +74,7 @@ pub fn attention(
             let base = (j * params.n_head_kv as usize + g) * head_dim;
             let mut dot = 0.0f32;
             for d in 0..head_dim {
-                dot += q_sh[d] * k[base + d] as f32;
+                dot += q_sh[d] * k[base + d];
             }
             dot * params.scale
         } else {
@@ -115,7 +116,7 @@ pub fn attention(
             let base = (j * params.n_head_kv as usize + g) * head_dim;
             let mut dot = 0.0f32;
             for d in 0..head_dim {
-                dot += q_sh[d] * k[base + d] as f32;
+                dot += q_sh[d] * k[base + d];
             }
             dot * params.scale
         } else {
@@ -131,7 +132,7 @@ pub fn attention(
             for t in 0..n {
                 let prob = (score_sh[t] - m).exp();
                 let base = ((chunk + t) * params.n_head_kv as usize + g) * head_dim + tid;
-                sum += prob * v[base] as f32;
+                sum += prob * v[base];
             }
             acc_sh[tid] += sum;
         }
@@ -141,6 +142,6 @@ pub fn attention(
     }
 
     if tid < head_dim {
-        out[h * head_dim + tid] = (acc_sh[tid] / l) as f16;
+        out[h * head_dim + tid] = acc_sh[tid] / l;
     }
 }

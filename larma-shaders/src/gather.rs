@@ -14,8 +14,8 @@ pub struct Params {
 pub fn gather_embed(
     #[spirv(global_invocation_id)] global_id: UVec3,
 
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] emb: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] out: &mut [f16],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] emb: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] out: &mut [f32],
     #[spirv(push_constant)] params: &Params,
 ) {
     let i = global_id.x as usize;

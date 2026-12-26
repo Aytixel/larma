@@ -13,10 +13,10 @@ pub struct Params {
 
 fn compute_tile(
     local_index: u32,
-    buffer: &[f16],
+    buffer: &[f32],
     params_row: u32,
     params_col: u32,
-    tile_buffer: &mut [f16; (TILE * TILE) as usize],
+    tile_buffer: &mut [f32; (TILE * TILE) as usize],
     tile_row: u32,
     tile_col: u32,
 ) {
@@ -32,12 +32,12 @@ pub fn matmul_gemm(
     #[spirv(workgroup_id)] workgroup_id: UVec3,
     #[spirv(local_invocation_index)] local_index: u32,
 
-    #[spirv(workgroup)] tile_a: &mut [f16; (TILE * TILE) as usize],
-    #[spirv(workgroup)] tile_b: &mut [f16; (TILE * TILE) as usize],
+    #[spirv(workgroup)] tile_a: &mut [f32; (TILE * TILE) as usize],
+    #[spirv(workgroup)] tile_b: &mut [f32; (TILE * TILE) as usize],
 
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] a: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] b: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] output: &mut [f16],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] a: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] b: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] output: &mut [f32],
     #[spirv(push_constant)] params: &Params,
 ) {
     let tile_row = workgroup_id.y * TILE;
@@ -46,7 +46,7 @@ pub fn matmul_gemm(
     let local_row = local_index / TILE;
     let local_col = local_index % TILE;
 
-    let mut acc = 0.0f16;
+    let mut acc = 0.0f32;
 
     for k_tile in 0..(params.cols_k + TILE - 1) / TILE {
         let k_offset = k_tile * TILE;

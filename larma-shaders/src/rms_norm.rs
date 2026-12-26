@@ -28,15 +28,15 @@ pub fn rms_norm_reduce(
 
     #[spirv(num_subgroups)] num_subgroups: u32,
 
-    #[spirv(workgroup)] subgroup_partials: &mut [f16; WORKGROUP_THREADS / SUBGROUP_THREADS],
+    #[spirv(workgroup)] subgroup_partials: &mut [f32; WORKGROUP_THREADS / SUBGROUP_THREADS],
 
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] x: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] partials: &mut [f16],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] x: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] partials: &mut [f32],
     #[spirv(push_constant)] params: &Params,
 ) {
     if global_id.x < params.n {
         let square = x[global_id.x as usize] * x[global_id.x as usize];
-        subgroup_partials[subgroup_id as usize] = subgroup_f_add(square as f32) as f16;
+        subgroup_partials[subgroup_id as usize] = subgroup_f_add(square);
     }
 
     workgroup_memory_barrier();
@@ -67,14 +67,14 @@ pub fn rms_norm_normalize(
     #[spirv(num_workgroups)] num_workgroups: UVec3,
     #[spirv(num_subgroups)] num_subgroups: u32,
 
-    #[spirv(workgroup)] rms: &mut f16,
+    #[spirv(workgroup)] rms: &mut f32,
     #[spirv(workgroup)] subgroup_partials: &mut [f32; WORKGROUP_THREADS / SUBGROUP_THREADS],
 
-    #[spirv(storage_buffer, descriptor_set = 1, binding = 0)] out: &mut [f16],
-    #[spirv(storage_buffer, descriptor_set = 1, binding = 1)] partials: &[f16],
+    #[spirv(storage_buffer, descriptor_set = 1, binding = 0)] out: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 1, binding = 1)] partials: &[f32],
     #[spirv(push_constant)] params: &Params,
 ) {
-    let mut partial = 0.0f16;
+    let mut partial = 0.0f32;
 
     for offset in (0..num_workgroups.x).step_by(WORKGROUP_THREADS) {
         let offset = local_id.x + offset;
@@ -86,14 +86,14 @@ pub fn rms_norm_normalize(
         partial += partials[offset as usize];
     }
 
-    subgroup_partials[subgroup_id as usize] = subgroup_f_add(partial as f32);
+    subgroup_partials[subgroup_id as usize] = subgroup_f_add(partial);
 
     workgroup_memory_barrier_with_group_sync();
 
     if subgroup_id == 0 && subgroup_local_id < num_subgroups {
         *rms = (subgroup_f_add(subgroup_partials[subgroup_local_id as usize]) / params.n as f32
             + params.epsilon)
-            .sqrt() as f16;
+            .sqrt();
     }
 
     workgroup_memory_barrier_with_group_sync();

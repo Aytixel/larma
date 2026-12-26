@@ -29,7 +29,7 @@ pub struct Params {
 pub fn rope(
     #[spirv(global_invocation_id)] global_id: UVec3,
 
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] x: &mut [f16],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] x: &mut [f32],
     #[spirv(push_constant)] params: &Params,
 ) {
     let i = global_id.x as usize;
@@ -53,9 +53,9 @@ pub fn rope(
             .powf((2.0 * d as f32) / params.head_dim as f32);
     let (cos, sin) = (theta.cos(), theta.sin());
 
-    let a = x[i] as f32;
-    let b = x[i + 1] as f32;
+    let a = x[i];
+    let b = x[i + 1];
 
-    x[i] = (a * cos - b * sin) as f16;
-    x[i + 1] = (a * sin + b * cos) as f16;
+    x[i] = a * cos - b * sin;
+    x[i + 1] = a * sin + b * cos;
 }
