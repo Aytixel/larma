@@ -1,6 +1,7 @@
 mod model;
 mod vulkan;
 
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::Context;
@@ -106,6 +107,7 @@ pub fn main() -> anyhow::Result<()> {
     let max_total = (prompt_tokens.len() + max_new).min(kv_cap);
     let mut seq = prompt_tokens.clone();
     let mut generated = Vec::new();
+    let mut prev_last_line_index: usize = 0;
 
     for pos in 0..max_total {
         if pos >= seq.len() {
@@ -124,14 +126,28 @@ pub fn main() -> anyhow::Result<()> {
         seq.push(next);
         generated.push(next);
 
+        // Rebuild display text: keep all newlines as-is (they're committed),
+        // and overwrite only the last line by splitting on the last newline.
+        let text = prompt.clone() + &tokenizer.decode(&generated, true)?;
+        let last_line = if let Some(index) = text.rfind("\n") {
+            if prev_last_line_index != index {
+                println!();
+                prev_last_line_index = index;
+            }
+
+            &text[index + 1..]
+        } else {
+            text.as_str()
+        };
+        print!("\r{last_line}");
+        std::io::stdout().flush()?;
+
         if next == eos {
-            log::info!("reached EOS");
             break;
         }
     }
 
-    let text = tokenizer.decode(&generated, true)?;
-    println!("\n--- generated ---\n{text}\n------------------");
+    println!();
 
     Ok(())
 }
