@@ -8,13 +8,24 @@ use spirv_std::spirv;
 pub const WORKGROUP_THREADS: usize = 256;
 const SUBGROUP_THREADS: usize = 32;
 
-/// Fused per-head QK RMSNorm + RoPE for one full-attention layer.
+/// YaRN blend boundaries — llama.cpp's defaults for the (usually absent)
+/// `rope.scaling.yarn_beta_fast` / `yarn_beta_slow` metadata keys.
+const BETA_FAST: f32 = 32.0;
+const BETA_SLOW: f32 = 1.0;
+
+/// Fused per-head QK RMSNorm + partial YaRN RoPE for one full-attention layer.
 ///
 /// Dispatched with `n_head + n_head_kv` workgroups. Query heads
 /// (`workgroup_id.x < n_head`) read `q_combined` (which packs `[q | gate]`
-/// per head), L2/RMS-normalize against `q_norm_w`, apply RoPE, and write the
+/// per head), RMS-normalize against `q_norm_w`, apply RoPE, and write the
 /// normalized query to `q` and the raw gate half to `gate`. KV heads read `k`,
 /// normalize against `k_norm_w`, apply RoPE, and rewrite `k` in place.
+///
+/// Only the first `n_rot` dimensions of each head are rotated (Qwen3.5 uses
+/// partial rotary — 64 of 256 dims); the remaining dims pass through. Within
+/// the rotary region, element `p` pairs with `p + n_rot/2` (llama.cpp's NeoX
+/// convention) and uses the YaRN-corrected frequency, mirroring
+/// `ggml_compute_forward_rope`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct Params {
@@ -24,6 +35,27 @@ pub struct Params {
     pub pos: u32,
     pub freq_base: f32,
     pub epsilon: f32,
+    /// Rotary width in elements (64 for Qwen3.5); dims at/above this are not
+    /// rotated.
+    pub n_rot: u32,
+    /// YaRN interpolation scale (`1 / rope.scaling.factor`).
+    pub freq_scale: f32,
+    /// Context length the YaRN correction is relative to
+    /// (`rope.scaling.original_context_length`).
+    pub n_ctx_orig: u32,
+    /// 1.0 for YaRN-scaled models, 0 otherwise (then only `freq_scale` applies).
+    pub ext_factor: f32,
+    /// Attention magnitude scaling folded into cos/sin. llama.cpp nets this to
+    /// 1.0 via its cancellation step; ggml re-applies the mscale factor for
+    /// `ext_factor != 0`.
+    pub attn_factor: f32,
+}
+
+/// `ggml_rope_yarn_corr_dim`: the dimension index at which a frequency's
+/// rotation ratio over `n_ctx_orig` positions drops to `beta` rotations.
+#[inline(always)]
+fn yarn_corr_dim(n_dims: f32, n_ctx_orig: f32, beta: f32, base: f32) -> f32 {
+    n_dims * (n_ctx_orig / (beta * 6.283185307179586)).ln() / (2.0 * base.ln())
 }
 
 #[spirv(compute(threads(256)))]
@@ -76,31 +108,101 @@ pub fn qk_norm_rope(
 
     workgroup_memory_barrier_with_group_sync();
 
-    // --- apply norm + RoPE per even/odd pair ---
+    // --- apply norm + RoPE ---
     let npairs = hd / 2;
+    let nrot = params.n_rot as usize;
+    let nrot_pairs = nrot / 2;
     if tid < npairs {
-        let d = tid * 2;
-        let theta = params.pos as f32 / params.freq_base.powf((2.0 * d as f32) / hd as f32);
-        let (c, s) = (theta.cos(), theta.sin());
-        let rms = *rms;
-
-        if is_q {
-            let src = head * 2 * hd;
-            let a = q_combined[src + d];
-            let b = q_combined[src + d + 1];
-            let na = a / rms * q_norm_w[d];
-            let nb = b / rms * q_norm_w[d + 1];
-            q[base + d] = na * c - nb * s;
-            q[base + d + 1] = na * s + nb * c;
-            gate[base + d] = q_combined[src + hd + d];
-            gate[base + d + 1] = q_combined[src + hd + d + 1];
+        let p = tid;
+        let rotate = p < nrot_pairs;
+        // Rotated pairs use the NeoX (p, p + n_rot/2) layout; the passthrough
+        // region beyond the rotary width is copied in adjacent pairs.
+        let (e0, e1) = if rotate {
+            (p, p + nrot_pairs)
         } else {
-            let a = k[base + d];
-            let b = k[base + d + 1];
-            let na = a / rms * k_norm_w[d];
-            let nb = b / rms * k_norm_w[d + 1];
-            k[base + d] = na * c - nb * s;
-            k[base + d + 1] = na * s + nb * c;
+            (2 * p, 2 * p + 1)
+        };
+
+        let src = head * 2 * hd;
+        let (a_raw, b_raw, w0, w1) = if is_q {
+            (
+                q_combined[src + e0],
+                q_combined[src + e1],
+                q_norm_w[e0],
+                q_norm_w[e1],
+            )
+        } else {
+            (k[base + e0], k[base + e1], k_norm_w[e0], k_norm_w[e1])
+        };
+        let rms = *rms;
+        let a = a_raw / rms * w0;
+        let b = b_raw / rms * w1;
+
+        if rotate {
+            // theta_p = pos * freq_base^(-2p / n_rot), then the YaRN blend
+            // between the interpolated and extrapolated frequencies.
+            let nrotf = nrot as f32;
+            let mut theta =
+                params.pos as f32 * ((-2.0 * p as f32 / nrotf) * params.freq_base.ln()).exp();
+            let interp = params.freq_scale * theta;
+            let mut mscale = params.attn_factor;
+            if params.ext_factor != 0.0 {
+                let c0 =
+                    yarn_corr_dim(nrotf, params.n_ctx_orig as f32, BETA_FAST, params.freq_base);
+                let c1 =
+                    yarn_corr_dim(nrotf, params.n_ctx_orig as f32, BETA_SLOW, params.freq_base);
+                // truncate (floor/ceil) and clamp to [0, n_rot - 1], as ggml does
+                let c0 = if c0 < 0.0 {
+                    0.0
+                } else if c0 > nrotf - 1.0 {
+                    nrotf - 1.0
+                } else {
+                    c0.floor()
+                };
+                let c1 = if c1 < 0.0 {
+                    0.0
+                } else if c1 > nrotf - 1.0 {
+                    nrotf - 1.0
+                } else {
+                    c1.ceil()
+                };
+                let y = (p as f32 - c0) / (c1 - c0).max(0.001);
+                let ramp = if y < 0.0 {
+                    1.0
+                } else if y > 1.0 {
+                    0.0
+                } else {
+                    1.0 - y
+                };
+                let mix = ramp * params.ext_factor;
+                theta = interp * (1.0 - mix) + theta * mix;
+                mscale *= 1.0 + 0.1 * (1.0 / params.freq_scale).ln();
+            } else {
+                theta = interp;
+            }
+            let cos = theta.cos() * mscale;
+            let sin = theta.sin() * mscale;
+
+            if is_q {
+                q[base + e0] = a * cos - b * sin;
+                q[base + e1] = a * sin + b * cos;
+            } else {
+                k[base + e0] = a * cos - b * sin;
+                k[base + e1] = a * sin + b * cos;
+            }
+        } else if is_q {
+            q[base + e0] = a;
+            q[base + e1] = b;
+        } else {
+            k[base + e0] = a;
+            k[base + e1] = b;
+        }
+
+        // raw gate half (query heads only)
+        if is_q {
+            let gsrc = src + hd;
+            gate[base + e0] = q_combined[gsrc + e0];
+            gate[base + e1] = q_combined[gsrc + e1];
         }
     }
 }

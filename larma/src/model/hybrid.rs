@@ -49,6 +49,12 @@ struct HybridConfig {
     conv_channels: usize,
     eps: f32,
     freq_base: f32,
+    // partial rotary + YaRN (llama.cpp conventions)
+    n_rot: usize,
+    freq_scale: f32,
+    n_ctx_orig: u32,
+    ext_factor: f32,
+    attn_factor: f32,
     vocab: usize,
     kv_cap: usize,
 }
@@ -100,6 +106,27 @@ impl HybridConfig {
             "delta-net head_v_dim != d_state (kernel assumes a shared state dim)"
         );
 
+        // Partial rotary width + YaRN scaling (llama.cpp conventions).
+        let n_rot = u("rope.dimension_count").unwrap_or(head_dim as u64) as usize;
+        let scaling_type = meta
+            .get(&format!("{arch}.rope.scaling.type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("linear");
+        let factor = f("rope.scaling.factor").unwrap_or(0.0);
+        let freq_scale = if factor > 0.0 {
+            1.0 / factor as f32
+        } else {
+            1.0
+        };
+        let n_ctx_orig = u("rope.scaling.original_context_length")
+            .or(u("context_length"))
+            .unwrap_or(0) as u32;
+        let ext_factor = if scaling_type == "yarn" { 1.0 } else { 0.0 };
+        // llama.cpp derives yarn_attn_factor from the scaling factor and then
+        // divides out ggml's internal re-application of the same mscale, so it
+        // nets to 1.0 whenever no explicit attn/yarn-log metadata is present.
+        let attn_factor = 1.0f32;
+
         Ok(Self {
             arch,
             n_layer,
@@ -118,6 +145,11 @@ impl HybridConfig {
             conv_channels,
             eps,
             freq_base,
+            n_rot,
+            freq_scale,
+            n_ctx_orig,
+            ext_factor,
+            attn_factor,
             vocab: 0,
             kv_cap: 0,
         })
@@ -301,7 +333,7 @@ impl<'a> HybridTransformer<'a> {
             let len = t.shape.iter().product::<u64>() as usize;
             let buf = device.upload_to_gpu::<u32>(&raw)?;
             let mut tmp = device.create_device_buffer::<f32>(len)?;
-            device.dequant(&buf, t.kind, len as u32, 1, &mut tmp)?;
+            device.dequant(&buf, t.kind, len as u32, 1, 0, &mut tmp)?;
             let f32v = device.download(&tmp)?;
             Ok(f32v)
         };
@@ -312,7 +344,7 @@ impl<'a> HybridTransformer<'a> {
             let raw = read_tensor_raw(path, model, t)?;
             let buf = device.upload_to_gpu::<u32>(&raw)?;
             let mut tmp = device.create_device_buffer::<f32>(channels * d_conv)?;
-            device.dequant(&buf, t.kind, channels as u32, d_conv as u32, &mut tmp)?;
+            device.dequant(&buf, t.kind, channels as u32, d_conv as u32, 0, &mut tmp)?;
             let sl = device.download(&tmp)?;
             let mut w = vec![0.0f32; d_conv * channels];
             for c in 0..channels {
@@ -412,10 +444,11 @@ impl<'a> HybridTransformer<'a> {
                 )?));
                 ssm_dt_bias.push(Some(load_norm_gpu(&format!("blk.{il}.ssm_dt.bias"))?));
                 ssm_a.push(Some(load_norm_gpu(&format!("blk.{il}.ssm_a"))?));
-                // GPU-resident conv history (ring of `d_conv - 1` vectors) and
-                // SSM state, both zero-initialized.
+                // GPU-resident conv history (ring of `d_conv` vectors holding
+                // the full causal window) and SSM state; both are zero-filled
+                // after the loop below.
                 conv_hist.push(Some(
-                    device.create_buffer::<f32>((config.d_conv - 1) * config.conv_channels)?,
+                    device.create_buffer::<f32>(config.d_conv * config.conv_channels)?,
                 ));
                 conv_count.push(Some(device.create_buffer::<u32>(1)?));
                 ssm_state.push(Some(device.create_buffer::<f32>(
@@ -472,6 +505,15 @@ impl<'a> HybridTransformer<'a> {
                 conv_hist.push(None);
                 conv_count.push(None);
                 ssm_state.push(None);
+            }
+        }
+
+        // Recurrent state and conv counts start at zero (GPU buffers are
+        // otherwise uninitialized VRAM).
+        for il in 0..config.n_layer {
+            if config.is_recr(il) {
+                device.clear_buffer(conv_count[il].as_ref().unwrap())?;
+                device.clear_buffer(ssm_state[il].as_ref().unwrap())?;
             }
         }
 
@@ -619,6 +661,7 @@ impl<'a> HybridTransformer<'a> {
             raw.kind,
             rows as u32,
             cols as u32,
+            0,
             dequant_scratch,
         )?;
         // The GEMM reads the scratch on the compute queue while the dequant
@@ -709,7 +752,17 @@ impl<'a> HybridTransformer<'a> {
             &delta_params,
         )?;
 
-        Ok(self.device.download(&self.result_buf)?)
+        // Output projection (gated-norm result -> hidden residual space).
+        Self::gemv_raw_into(
+            self.device,
+            &mut self.dequant_scratch,
+            self.ssm_out[il].as_ref().unwrap(),
+            config.hidden,
+            config.value_dim,
+            &self.result_buf,
+            &mut self.down,
+        )?;
+        Ok(self.device.download(&self.down)?)
     }
 
     /// Run a full-attention layer entirely on the GPU: projections, fused QK
@@ -763,6 +816,11 @@ impl<'a> HybridTransformer<'a> {
                 pos,
                 freq_base: config.freq_base,
                 epsilon: config.eps,
+                n_rot: config.n_rot as u32,
+                freq_scale: config.freq_scale,
+                n_ctx_orig: config.n_ctx_orig,
+                ext_factor: config.ext_factor,
+                attn_factor: config.attn_factor,
             },
         )?;
 
@@ -881,6 +939,7 @@ impl<'a> Model for HybridTransformer<'a> {
                 self.ffn_gate[il].kind,
                 config.intermediate as u32,
                 config.hidden as u32,
+                0,
                 &mut self.dequant_scratch,
             )?;
             self.device.dequant_join()?;
@@ -896,6 +955,7 @@ impl<'a> Model for HybridTransformer<'a> {
                 self.ffn_up[il].kind,
                 config.intermediate as u32,
                 config.hidden as u32,
+                0,
                 &mut self.dequant_scratch,
             )?;
             self.device.dequant_join()?;
@@ -913,6 +973,7 @@ impl<'a> Model for HybridTransformer<'a> {
                 self.ffn_down[il].kind,
                 config.hidden as u32,
                 config.intermediate as u32,
+                0,
                 &mut self.dequant_scratch,
             )?;
             self.device.dequant_join()?;
@@ -944,6 +1005,7 @@ impl<'a> Model for HybridTransformer<'a> {
                 self.output_head.kind,
                 rows,
                 hidden,
+                start,
                 &mut self.dequant_scratch,
             )?;
             self.device.dequant_join()?;

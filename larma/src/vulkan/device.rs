@@ -321,6 +321,20 @@ impl Device {
         Ok(())
     }
 
+    /// Zero-fill a device-local buffer. GPU allocations are uninitialized VRAM,
+    /// so recurrent state (SSM matrices, conv sample counts) that must start at
+    /// zero is cleared explicitly after allocation.
+    pub fn clear_buffer<T>(&self, buf: &Buffer<T>) -> anyhow::Result<()> {
+        let command_buffer = self.command_pool.buffer()?;
+        unsafe {
+            self.device
+                .cmd_fill_buffer(command_buffer.handle, buf.handle(), 0, buf.size(), 0);
+        }
+        command_buffer.submit(self.queue, &self.fence)?;
+        self.fence.wait()?;
+        Ok(())
+    }
+
     fn x_inplace_operation(&self, kernel_name: &str, x: &mut Buffer<f32>) -> anyhow::Result<()> {
         let n = x.len() as u32;
         let groups = n.div_ceil(256);
@@ -579,8 +593,9 @@ impl Device {
     }
 
     /// Dequantize raw tensor bytes (as u32 words) into the preallocated `dst`
-    /// `f16` buffer laid out row-major `[out_rows, in_cols]`. `dst` must have
-    /// at least `out_rows * in_cols` elements (it may be larger and is
+    /// `f32` buffer laid out row-major `[out_rows, in_cols]`. `row_start` is
+    /// the first output row within the full tensor (chunked LM head); `dst` must
+    /// have at least `out_rows * in_cols` elements (it may be larger and is
     /// reused across dequants to keep VRAM low).
     ///
     /// K-quant types (block sizes 84..292 bytes) run the block-parallel
@@ -592,6 +607,7 @@ impl Device {
         kind: u32,
         out_rows: u32,
         in_cols: u32,
+        row_start: u32,
         dst: &mut Buffer<f32>,
     ) -> anyhow::Result<()> {
         let numel = out_rows as usize * in_cols as usize;
@@ -600,6 +616,7 @@ impl Device {
             kind,
             out_rows,
             in_cols,
+            row_start,
         };
         log::debug!("dequant: kind={kind} {out_rows}x{in_cols}");
 
@@ -946,7 +963,7 @@ layout! {
         partials: Buffer<f32>
     },
     set = [
-        [x, partials],
+        [x, out, partials],
         [out, partials]
     ]
 }

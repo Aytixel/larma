@@ -14,6 +14,9 @@ pub struct Params {
     pub kind: u32,
     pub out_rows: u32,
     pub in_cols: u32,
+    /// First output row of this chunk within the full tensor (chunked LM
+    /// head). Raw bytes are indexed from global element `row_start * in_cols`.
+    pub row_start: u32,
 }
 
 #[repr(C)]
@@ -281,10 +284,11 @@ pub fn dequant(
         return;
     }
 
-    let r = id / params.in_cols as usize;
-    let c = id % params.in_cols as usize;
-    // stored order is column-major ne[0]=in, ne[1]=out
-    let flat = c * params.out_rows as usize + r;
+    // GGUF stores 2D weights column-major with dims `[in, out]`, i.e. every
+    // output row is a contiguous run of `in_cols` elements — the same order as
+    // the row-major `[out, in]` scratch the GEMM kernels read. So chunk element
+    // `id` lives at global element `row_start * in_cols + id`.
+    let flat = params.row_start as usize * params.in_cols as usize + id;
 
     out[id] = decode_elem(raw, params.kind, flat);
 }
@@ -314,24 +318,24 @@ pub fn dequant_blocks(
         return;
     }
 
+    // Blocks are indexed in the full tensor's flat order (a chunk starts at
+    // `row_start`); the scatter target stays chunk-local.
+    let gblk = params.row_start as usize * in_cols / QK_K + blk;
+
     let mut y = [0.0f32; QK_K];
     match params.kind {
-        10 => block_q2_k(raw, blk * B_Q2K, &mut y),
-        11 => block_q3_k(raw, blk * B_Q3K, &mut y),
-        12 => block_q4_k(raw, blk * B_Q4K, &mut y),
-        13 => block_q5_k(raw, blk * B_Q5K, &mut y),
-        14 => block_q6_k(raw, blk * B_Q6K, &mut y),
-        15 => block_q8_k(raw, blk * B_Q8K, &mut y),
+        10 => block_q2_k(raw, gblk * B_Q2K, &mut y),
+        11 => block_q3_k(raw, gblk * B_Q3K, &mut y),
+        12 => block_q4_k(raw, gblk * B_Q4K, &mut y),
+        13 => block_q5_k(raw, gblk * B_Q5K, &mut y),
+        14 => block_q6_k(raw, gblk * B_Q6K, &mut y),
+        15 => block_q8_k(raw, gblk * B_Q8K, &mut y),
         _ => return,
     }
 
-    // flat is the column-major storage index; transpose into row-major out.
     for e in 0..QK_K {
-        let flat = base + e;
-        if flat < numel {
-            let r = flat % out_rows;
-            let c = flat / out_rows;
-            out[r * in_cols + c] = y[e];
+        if base + e < numel {
+            out[base + e] = y[e];
         }
     }
 }
@@ -349,8 +353,9 @@ pub fn gather_embed_dequant(
 ) {
     let c = global_id.x as usize;
     if c < params.hidden as usize {
-        // row-major [vocab, hidden] -> column-major flat index
-        let flat = c * params.vocab as usize + params.token as usize;
+        // GGUF dims `[hidden, vocab]` column-major: token `t`'s row is the
+        // contiguous run at `t * hidden`.
+        let flat = params.token as usize * params.hidden as usize + c;
         out[c] = decode_elem(raw, params.kind, flat);
     }
 }

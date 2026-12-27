@@ -33,7 +33,9 @@ pub fn conv1d_update(
 ) {
     let ch = params.channels as usize;
     let dc = params.d_conv as usize;
-    let k = dc - 1; // number of history slots
+    // The ring holds the full `d_conv`-wide window (the newest sample occupies
+    // the last slot), so the compute pass can index slot `j` directly.
+    let k = dc;
     let last = if k > 0 { k - 1 } else { 0 };
     let c = global_id.x as usize;
     if c >= ch {
@@ -75,9 +77,10 @@ pub fn conv1d_compute(
 
     let mut acc = 0.0f32;
     for j in 0..dc {
-        let idx = j as i32 - (dc as i32 - valid);
-        let val = if idx >= 0 {
-            hist[idx as usize * ch + c]
+        // Slot `j` holds sample `t - dc + 1 + j` once that sample has been
+        // appended; earlier slots were never written and count as zero padding.
+        let val = if valid - dc as i32 + j as i32 >= 0 {
+            hist[j * ch + c]
         } else {
             0.0
         };

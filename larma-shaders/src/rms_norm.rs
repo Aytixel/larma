@@ -17,8 +17,9 @@ pub struct Params {
 pub const WORKGROUP_THREADS: usize = 256;
 const SUBGROUP_THREADS: usize = 32;
 
-/// Pass 1: each workgroup reduces its contiguous chunk of the row to one
-/// partial sum of squares, written to `partials[workgroup_id]`.
+/// Pass 1: each workgroup copies its contiguous chunk of the row into `out`
+/// (so the normalize pass can scale it in place) and reduces it to one partial
+/// sum of squares, written to `partials[workgroup_id]`.
 #[spirv(compute(threads(256)))]
 pub fn rms_norm_reduce(
     #[spirv(global_invocation_id)] global_id: UVec3,
@@ -31,11 +32,14 @@ pub fn rms_norm_reduce(
     #[spirv(workgroup)] subgroup_partials: &mut [f32; WORKGROUP_THREADS / SUBGROUP_THREADS],
 
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] x: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] out: &mut [f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] partials: &mut [f32],
     #[spirv(push_constant)] params: &Params,
 ) {
     if global_id.x < params.n {
-        let square = x[global_id.x as usize] * x[global_id.x as usize];
+        let i = global_id.x as usize;
+        out[i] = x[i];
+        let square = x[i] * x[i];
         subgroup_partials[subgroup_id as usize] = subgroup_f_add(square);
     }
 
