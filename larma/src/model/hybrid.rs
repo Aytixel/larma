@@ -270,6 +270,14 @@ struct HybridTransformer<'a> {
     /// Reusable chunk buffer for the LM-head projection (avoids dequantizing
     /// the full `vocab × hidden` output head — ~4GB f32 — at once).
     logits_chunk: Buffer<f32>,
+    /// Reusable local norm workspace (avoids per-call allocation).
+    norm_buf: Buffer<f32>,
+    /// Second norm workspace: lets `linear_attention` / `full_attention` take
+    /// `&self.norm_buf` as input while the attention functions still need
+    /// `&mut self` for their scratch buffers.
+    norm_buf2: Buffer<f32>,
+    /// Prefill batch size: how many prompt tokens to feed per forward pass.
+    batch_size: usize,
 }
 
 impl<'a> HybridTransformer<'a> {
@@ -306,6 +314,7 @@ impl<'a> HybridTransformer<'a> {
         config.hidden = tok_embd.shape[0] as usize;
         config.vocab = tok_embd.shape[1] as usize;
         config.kv_cap = options.kv_cap.unwrap_or(16384);
+        let batch_size = options.batch_size.unwrap_or(1).max(1);
 
         let n_headkhd = config.n_head * config.head_dim;
         let n_kvkhd = config.n_head_kv * config.head_dim;
@@ -589,6 +598,8 @@ impl<'a> HybridTransformer<'a> {
         let result_buf = device.create_buffer(config.value_dim)?;
         let x = device.create_buffer(hidden)?;
         let logits_chunk = device.create_buffer(config.vocab.min(OUT_HEAD_CHUNK))?;
+        let norm_buf = device.create_buffer(hidden)?;
+        let norm_buf2 = device.create_buffer(hidden)?;
 
         Ok(Self {
             device,
@@ -642,6 +653,9 @@ impl<'a> HybridTransformer<'a> {
             result_buf,
             x,
             logits_chunk,
+            norm_buf,
+            norm_buf2,
+            batch_size,
         })
     }
 
@@ -672,20 +686,22 @@ impl<'a> HybridTransformer<'a> {
     }
 
     /// Run the recurrent (gated delta-net) layer entirely on the GPU.
+    /// Output projection writes into `self.attn_out` (hidden-sized).
     #[allow(non_snake_case)]
-    fn linear_attention(&mut self, il: usize, norm: &Buffer<f32>) -> Result<Vec<f32>> {
+    fn linear_attention(&mut self, il: usize) -> Result<()> {
         let config = &self.config;
         let h_v = config.num_v_heads;
         let h_k = config.num_k_heads;
 
-        // projections into reusable GPU buffers
+        // projections into reusable GPU buffers (norm input is `self.norm_buf2`,
+        // copied there by the caller so we can hold `&mut self`).
         Self::gemv_raw_into(
             self.device,
             &mut self.dequant_scratch,
             self.wqkv[il].as_ref().unwrap(),
             config.conv_channels,
             config.hidden,
-            norm,
+            &self.norm_buf2,
             &mut self.qkv_buf,
         )?;
         Self::gemv_raw_into(
@@ -694,7 +710,7 @@ impl<'a> HybridTransformer<'a> {
             self.wgate[il].as_ref().unwrap(),
             config.value_dim,
             config.hidden,
-            norm,
+            &self.norm_buf2,
             &mut self.z_buf,
         )?;
         Self::gemv_raw_into(
@@ -703,7 +719,7 @@ impl<'a> HybridTransformer<'a> {
             self.ssm_alpha[il].as_ref().unwrap(),
             h_v,
             config.hidden,
-            norm,
+            &self.norm_buf2,
             &mut self.alpha_buf,
         )?;
         Self::gemv_raw_into(
@@ -712,7 +728,7 @@ impl<'a> HybridTransformer<'a> {
             self.ssm_beta[il].as_ref().unwrap(),
             h_v,
             config.hidden,
-            norm,
+            &self.norm_buf2,
             &mut self.beta_buf,
         )?;
 
@@ -760,15 +776,16 @@ impl<'a> HybridTransformer<'a> {
             config.hidden,
             config.value_dim,
             &self.result_buf,
-            &mut self.down,
+            &mut self.attn_out,
         )?;
-        Ok(self.device.download(&self.down)?)
+        Ok(())
     }
 
     /// Run a full-attention layer entirely on the GPU: projections, fused QK
     /// RMSNorm+RoPE, attention, sigmoid gating, and the output projection.
+    /// Output projection writes into `self.attn_out` (hidden-sized).
     #[allow(non_snake_case)]
-    fn full_attention(&mut self, il: usize, pos: u32, norm: &Buffer<f32>) -> Result<Vec<f32>> {
+    fn full_attention(&mut self, il: usize, pos: u32) -> Result<()> {
         let config = &self.config;
         let n_hhd = config.n_head * config.head_dim;
         let n_kvkhd = config.n_head_kv * config.head_dim;
@@ -779,7 +796,7 @@ impl<'a> HybridTransformer<'a> {
             self.attn_q[il].as_ref().unwrap(),
             n_hhd * 2,
             config.hidden,
-            norm,
+            &self.norm_buf2,
             &mut self.q_combined,
         )?;
         Self::gemv_raw_into(
@@ -788,7 +805,7 @@ impl<'a> HybridTransformer<'a> {
             self.attn_k[il].as_ref().unwrap(),
             n_kvkhd,
             config.hidden,
-            norm,
+            &self.norm_buf2,
             &mut self.k_buf,
         )?;
         Self::gemv_raw_into(
@@ -797,7 +814,7 @@ impl<'a> HybridTransformer<'a> {
             self.attn_v[il].as_ref().unwrap(),
             n_kvkhd,
             config.hidden,
-            norm,
+            &self.norm_buf2,
             &mut self.v_buf,
         )?;
 
@@ -865,7 +882,7 @@ impl<'a> HybridTransformer<'a> {
             n_hhd as u32,
         )?;
 
-        // output projection (reuse the hidden-sized `down` scratch)
+        // output projection (writes directly into the hidden-sized `attn_out`)
         Self::gemv_raw_into(
             self.device,
             &mut self.dequant_scratch,
@@ -873,13 +890,9 @@ impl<'a> HybridTransformer<'a> {
             config.hidden,
             n_hhd,
             &self.gated,
-            &mut self.down,
+            &mut self.attn_out,
         )?;
-        Ok(self.device.download(&self.down)?)
-    }
-
-    fn buf_from_f32(&self, v: &[f32]) -> Result<Buffer<f32>> {
-        self.device.buffer_from_slice(v)
+        Ok(())
     }
 }
 
@@ -889,107 +902,165 @@ impl<'a> Model for HybridTransformer<'a> {
     }
 
     fn forward_token(&mut self, token: u32, pos: u32) -> Result<Vec<f32>> {
+        self.forward_impl(&[token], pos, true)
+    }
+
+    fn forward_batch(&mut self, tokens: &[u32], pos_start: u32) -> Result<Vec<f32>> {
+        let n = tokens.len();
+        if n == 1 {
+            return self.forward_impl(tokens, pos_start, true);
+        }
+
+        // Run the trunk for all tokens, then the last token again with LM head.
+        // KV writes and state updates are idempotent overwrites at the same
+        // position, so the second pass is safe.
+        self.forward_impl(tokens, pos_start, false)?;
+
+        let last_tok = tokens[n - 1];
+        let last_pos = pos_start + (n as u32) - 1;
+        self.forward_impl(&[last_tok], last_pos, true)
+    }
+}
+
+impl<'a> HybridTransformer<'a> {
+    /// Shared forward pass for both single-token and batched prefill.
+    ///
+    /// When `run_lm_head` is true, the final norm + chunked LM head projection
+    /// runs and logits are returned. When false (used for intermediate prefill
+    /// chunks), only the trunk runs — the LM head is skipped and an empty vec
+    /// is returned.
+    fn forward_impl(
+        &mut self,
+        tokens: &[u32],
+        pos_start: u32,
+        run_lm_head: bool,
+    ) -> Result<Vec<f32>> {
         let config = self.config.clone();
+        let n_tokens = tokens.len();
+        ensure!(n_tokens > 0, "forward_impl requires at least one token");
         ensure!(
-            (pos as usize) < config.kv_cap,
-            "position {pos} exceeds KV capacity {}",
+            (pos_start as usize + n_tokens - 1) < config.kv_cap,
+            "positions {}..{} exceed KV capacity {}",
+            pos_start,
+            pos_start + n_tokens as u32 - 1,
             config.kv_cap
         );
 
-        self.device.gather_embed_dequant(
-            &self.emb_raw,
-            self.emb_kind,
-            token,
-            config.hidden as u32,
-            config.vocab as u32,
-            &mut self.x,
-        )?;
+        for ti in 0..n_tokens {
+            let token = tokens[ti];
+            let pos = pos_start + ti as u32;
 
-        // local norm workspace (not a struct field, so we can pass it by
-        // reference while `self` is mutably borrowed by the layer methods)
-        let mut norm_buf = self.device.create_buffer(config.hidden)?;
-
-        for il in 0..config.n_layer {
-            // attention pre-norm (GPU weighted RMSNorm on a copy of x)
-            self.device.rms_norm_weighted(
-                &self.x,
-                &self.attn_norm[il],
-                &mut norm_buf,
-                config.eps,
+            // Embedding gather into `self.x`.
+            self.device.gather_embed_dequant(
+                &self.emb_raw,
+                self.emb_kind,
+                token,
+                config.hidden as u32,
+                config.vocab as u32,
+                &mut self.x,
             )?;
 
-            let attn_out = if config.is_recr(il) {
-                self.linear_attention(il, &norm_buf)?
-            } else {
-                self.full_attention(il, pos, &norm_buf)?
-            };
-            let attn_out_buf = self.buf_from_f32(&attn_out)?;
-            self.device.add(&mut self.x, &attn_out_buf)?;
+            for il in 0..config.n_layer {
+                // attention pre-norm: weighted RMSNorm of x into norm_buf.
+                self.device.rms_norm_weighted(
+                    &self.x,
+                    &self.attn_norm[il],
+                    &mut self.norm_buf,
+                    config.eps,
+                )?;
 
-            // FFN (post-attention norm on GPU, separate residual)
-            self.device.rms_norm_weighted(
-                &self.x,
-                &self.post_norm[il],
-                &mut norm_buf,
-                config.eps,
-            )?;
+                // Copy norm_buf -> norm_buf2 so the attention methods can take
+                // `&mut self` while still reading the normalized input.
+                self.device.copy_f32_region(
+                    &self.norm_buf,
+                    0,
+                    &mut self.norm_buf2,
+                    0,
+                    config.hidden,
+                )?;
 
-            self.device.dequant(
-                &self.ffn_gate[il].buf,
-                self.ffn_gate[il].kind,
-                config.intermediate as u32,
-                config.hidden as u32,
-                0,
-                &mut self.dequant_scratch,
-            )?;
-            self.device.dequant_join()?;
-            self.device.matmul_gemv(
-                &self.dequant_scratch,
-                &norm_buf,
-                config.intermediate as u32,
-                config.hidden as u32,
-                &mut self.gate,
-            )?;
-            self.device.dequant(
-                &self.ffn_up[il].buf,
-                self.ffn_up[il].kind,
-                config.intermediate as u32,
-                config.hidden as u32,
-                0,
-                &mut self.dequant_scratch,
-            )?;
-            self.device.dequant_join()?;
-            self.device.matmul_gemv(
-                &self.dequant_scratch,
-                &norm_buf,
-                config.intermediate as u32,
-                config.hidden as u32,
-                &mut self.up,
-            )?;
-            self.device.silu(&mut self.gate)?;
-            self.device.mul(&mut self.up, &self.gate)?;
-            self.device.dequant(
-                &self.ffn_down[il].buf,
-                self.ffn_down[il].kind,
-                config.hidden as u32,
-                config.intermediate as u32,
-                0,
-                &mut self.dequant_scratch,
-            )?;
-            self.device.dequant_join()?;
-            self.device.matmul_gemv(
-                &self.dequant_scratch,
-                &self.up,
-                config.hidden as u32,
-                config.intermediate as u32,
-                &mut self.down,
-            )?;
-            self.device.add(&mut self.x, &self.down)?;
+                // Attention (or linear-attention) layer writes into `self.attn_out`.
+                if config.is_recr(il) {
+                    self.linear_attention(il)?;
+                } else {
+                    self.full_attention(il, pos)?;
+                }
+                self.device.add(&mut self.x, &self.attn_out)?;
+
+                // FFN (post-attention norm on GPU, separate residual)
+                self.device.rms_norm_weighted(
+                    &self.x,
+                    &self.post_norm[il],
+                    &mut self.norm_buf,
+                    config.eps,
+                )?;
+
+                // Gate + up projections (share scratch).
+                self.device.dequant(
+                    &self.ffn_gate[il].buf,
+                    self.ffn_gate[il].kind,
+                    config.intermediate as u32,
+                    config.hidden as u32,
+                    0,
+                    &mut self.dequant_scratch,
+                )?;
+                self.device.dequant_join()?;
+                self.device.matmul_gemv(
+                    &self.dequant_scratch,
+                    &self.norm_buf,
+                    config.intermediate as u32,
+                    config.hidden as u32,
+                    &mut self.gate,
+                )?;
+                self.device.dequant(
+                    &self.ffn_up[il].buf,
+                    self.ffn_up[il].kind,
+                    config.intermediate as u32,
+                    config.hidden as u32,
+                    0,
+                    &mut self.dequant_scratch,
+                )?;
+                self.device.dequant_join()?;
+                self.device.matmul_gemv(
+                    &self.dequant_scratch,
+                    &self.norm_buf,
+                    config.intermediate as u32,
+                    config.hidden as u32,
+                    &mut self.up,
+                )?;
+                self.device.silu(&mut self.gate)?;
+                self.device.mul(&mut self.up, &self.gate)?;
+                self.device.dequant(
+                    &self.ffn_down[il].buf,
+                    self.ffn_down[il].kind,
+                    config.hidden as u32,
+                    config.intermediate as u32,
+                    0,
+                    &mut self.dequant_scratch,
+                )?;
+                self.device.dequant_join()?;
+                self.device.matmul_gemv(
+                    &self.dequant_scratch,
+                    &self.up,
+                    config.hidden as u32,
+                    config.intermediate as u32,
+                    &mut self.down,
+                )?;
+                self.device.add(&mut self.x, &self.down)?;
+            }
+        }
+
+        if !run_lm_head {
+            return Ok(Vec::new());
         }
 
         // final norm + LM head
-        self.device
-            .rms_norm_weighted(&self.x, &self.output_norm, &mut norm_buf, config.eps)?;
+        self.device.rms_norm_weighted(
+            &self.x,
+            &self.output_norm,
+            &mut self.norm_buf,
+            config.eps,
+        )?;
 
         // Chunked LM head: dequant + GEMV a block of vocab rows at a time into
         // the shared scratch. Avoids materializing a ~2GB f16 dequant of the
@@ -1011,7 +1082,7 @@ impl<'a> Model for HybridTransformer<'a> {
             self.device.dequant_join()?;
             self.device.matmul_gemv(
                 &self.dequant_scratch,
-                &norm_buf,
+                &self.norm_buf,
                 rows,
                 hidden,
                 &mut self.logits_chunk,

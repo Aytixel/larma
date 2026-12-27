@@ -17,6 +17,9 @@ pub struct BuildOptions {
     /// Override the KV cache capacity (in tokens). Defaults to
     /// `min(context_length, 16384)`.
     pub kv_cap: Option<usize>,
+    /// Prefill batch size: how many prompt tokens to feed per forward pass.
+    /// `None` = 1 (legacy per-token path).
+    pub batch_size: Option<usize>,
 }
 
 /// A loaded, runnable model. Implementations are backend-agnostic from the
@@ -31,6 +34,20 @@ pub trait Model {
     /// Positions must be visited in strictly increasing order (this is an
     /// autoregressive cache).
     fn forward_token(&mut self, token: u32, pos: u32) -> Result<Vec<f32>>;
+
+    /// Run `tokens.len()` tokens through the model, advancing positions from
+    /// `pos_start`. Returns the logits for the **last** token in the batch
+    /// only — intermediate tokens just populate the KV/state caches.
+    ///
+    /// Default impl falls back to looping `forward_token` (minus the LM head
+    /// for non-final tokens, which the impl can optimize by skipping).
+    fn forward_batch(&mut self, tokens: &[u32], pos_start: u32) -> Result<Vec<f32>> {
+        let mut logits = Vec::new();
+        for (i, &tok) in tokens.iter().enumerate() {
+            logits = self.forward_token(tok, pos_start + i as u32)?;
+        }
+        Ok(logits)
+    }
 }
 
 /// Factory for a concrete architecture. Register instances on a [`Registry`]

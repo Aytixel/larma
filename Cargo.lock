@@ -646,6 +646,7 @@ dependencies = [
  "ash",
  "bytemuck",
  "cargo-gpu-install",
+ "clap",
  "env_logger",
  "gguf-rs",
  "glam",

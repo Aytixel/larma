@@ -3,13 +3,42 @@ mod vulkan;
 
 use std::io::Write;
 use std::path::Path;
+use std::time::Instant;
 
 use anyhow::Context;
+use clap::Parser;
 use gguf_rs::get_gguf_container;
 use shimmytok::Tokenizer;
 
 use crate::model::{BuildOptions, Registry, sampler::Sampler};
 use crate::vulkan::Backend;
+
+#[derive(Parser)]
+#[command(about = "larma - Vulkan compute-shader LLM inference")]
+struct Args {
+    /// Path to the GGUF model file
+    model: String,
+
+    /// Prompt text
+    #[arg(default_value = "Hello")]
+    prompt: String,
+
+    /// Maximum new tokens to generate
+    #[arg(default_value = "128")]
+    max_new: usize,
+
+    /// Sampling temperature
+    #[arg(default_value = "0.7")]
+    temperature: f32,
+
+    /// Batch size for prefill (number of tokens processed per forward pass)
+    #[arg(long, default_value = "1")]
+    batch: usize,
+
+    /// List tensor layout and exit (without initializing Vulkan)
+    #[arg(long)]
+    list_tensors: bool,
+}
 
 pub fn main() -> anyhow::Result<()> {
     env_logger::try_init_from_env(
@@ -18,16 +47,12 @@ pub fn main() -> anyhow::Result<()> {
             .write_style("LARMA_LOG_STYLE"),
     )?;
 
-    let mut args = std::env::args().skip(1);
-    let first = args.next();
+    let args = Args::parse();
 
-    // `--list-tensors <model.gguf>` prints the model's tensor layout and exits
+    // `--list-tensors` prints the model's tensor layout and exits
     // without initializing Vulkan. Useful for adapting to a new architecture.
-    if first.as_deref() == Some("--list-tensors") {
-        let path = args
-            .next()
-            .context("usage: larma --list-tensors <model.gguf>")?;
-        let mut container = get_gguf_container(&path)?;
+    if args.list_tensors {
+        let mut container = get_gguf_container(&args.model)?;
         let model = container.decode()?;
         for tensor in model.tensors() {
             let shape = tensor
@@ -44,11 +69,15 @@ pub fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let gguf_filename =
-        first.context("usage: larma <model.gguf> [prompt] [max_new] [temperature]")?;
-    let prompt = args.next().unwrap_or_else(|| "Hello".to_string());
-    let max_new: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(128);
-    let temperature: f32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(0.7);
+    let gguf_filename = args.model;
+    let prompt = args.prompt;
+    let max_new = args.max_new;
+    let temperature = args.temperature;
+    let batch_size = if args.batch > 1 {
+        Some(args.batch)
+    } else {
+        None
+    };
 
     let devices = Backend::new()?.select_devices()?;
     let device = devices.first().context("no devices found")?;
@@ -82,13 +111,13 @@ pub fn main() -> anyhow::Result<()> {
 
     let tokenizer = Tokenizer::from_gguf_file(&gguf_filename)?;
 
+    let options = BuildOptions {
+        kv_cap: None,
+        batch_size,
+    };
+
     let registry = Registry::new();
-    let mut model = registry.build(
-        device,
-        &gguf_filename,
-        &gguf_model,
-        &BuildOptions::default(),
-    )?;
+    let mut model = registry.build(device, &gguf_filename, &gguf_model, &options)?;
     log::info!("config: {:?}", model.config());
 
     let prompt_tokens = tokenizer.encode(&prompt, false)?;
@@ -104,27 +133,48 @@ pub fn main() -> anyhow::Result<()> {
     let eos = tokenizer.eos_token();
     let mut sampler = Sampler::new(temperature, 0.9, 40);
 
+    let bs = batch_size.unwrap_or(1);
     let max_total = (prompt_tokens.len() + max_new).min(kv_cap);
     let mut seq = prompt_tokens.clone();
     let mut generated = Vec::new();
     let mut prev_last_line_index: usize = 0;
 
-    for pos in 0..max_total {
-        if pos >= seq.len() {
-            break;
+    // Phase 1: batched prefill — feed the prompt through in chunks of `bs`.
+    // All chunks run the trunk; only the last chunk's forward_batch computes
+    // the LM head (for the first generated token).
+    let prefill_start = Instant::now();
+    let mut first_logits: Option<Vec<f32>> = None;
+    let mut prompt_pos: usize = 0;
+    while prompt_pos < prompt_tokens.len() {
+        let end = (prompt_pos + bs).min(prompt_tokens.len());
+        let chunk = &prompt_tokens[prompt_pos..end];
+        let logits = model.forward_batch(chunk, prompt_pos as u32)?;
+        if end >= prompt_tokens.len() {
+            first_logits = Some(logits);
         }
+        prompt_pos = end;
+    }
+    let prefill_elapsed = prefill_start.elapsed();
+    let prefill_tps = prompt_tokens.len() as f64 / prefill_elapsed.as_secs_f64();
+    log::info!(
+        "prefill: {} tokens in {prefill_elapsed:.3?} ({prefill_tps:.1} tok/s, bs={bs})",
+        prompt_tokens.len(),
+    );
 
-        let logits = model.forward_token(seq[pos], pos as u32)?;
-
-        // Only the last present token extends the sequence; intermediate prompt
-        // tokens just populate the KV cache.
-        if pos + 1 < seq.len() {
-            continue;
+    // Phase 2: decode loop — starting from the last prompt token's position.
+    let decode_start = Instant::now();
+    let mut logits = first_logits.unwrap_or_default();
+    let mut pos = prompt_tokens.len() as u32;
+    let mut decode_tokens = 0usize;
+    loop {
+        if logits.is_empty() {
+            break;
         }
 
         let next = sampler.sample(&logits);
         seq.push(next);
         generated.push(next);
+        decode_tokens += 1;
 
         // Rebuild display text: keep all newlines as-is (they're committed),
         // and overwrite only the last line by splitting on the last newline.
@@ -145,9 +195,24 @@ pub fn main() -> anyhow::Result<()> {
         if next == eos {
             break;
         }
+
+        logits = model.forward_token(next, pos)?;
+        pos += 1;
+
+        if seq.len() >= max_total {
+            break;
+        }
     }
 
     println!();
+
+    let decode_elapsed = decode_start.elapsed();
+    let decode_tps = if decode_tokens > 0 {
+        decode_tokens as f64 / decode_elapsed.as_secs_f64()
+    } else {
+        0.0
+    };
+    log::info!("decode: {decode_tokens} tokens in {decode_elapsed:.3?} ({decode_tps:.1} tok/s)");
 
     Ok(())
 }

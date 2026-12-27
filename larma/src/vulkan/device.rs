@@ -28,6 +28,36 @@ use crate::{
 /// Dequant workgroup size of the block-parallel kernel.
 const DEQUANT_WG: u32 = 256;
 
+/// Workgroup size shared by every compute kernel (fixed at compile time in
+/// the shaders via `#[spirv(compute(threads(256)))]`).
+const WG_SIZE: u32 = 256;
+
+/// Query the physical device's subgroup size from the selected queue family's
+/// per-family limits, so tile sizing follows the actual hardware (32 on Intel
+/// Arc / Turing+, 64/128 on some AMD and older Intel).
+fn query_subgroup_size(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+) -> anyhow::Result<u32> {
+    let mut limits = vk::PhysicalDeviceSubgroupProperties::default();
+    let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut limits);
+
+    unsafe { instance.get_physical_device_properties2(physical_device, &mut props) };
+
+    let supported = limits
+        .supported_stages
+        .contains(vk::ShaderStageFlags::COMPUTE)
+        && (limits.supported_operations & vk::SubgroupFeatureFlags::ARITHMETIC)
+            == vk::SubgroupFeatureFlags::ARITHMETIC;
+
+    ensure!(
+        supported && limits.subgroup_size > 0,
+        "no compute subgroup support with arithmetic operations"
+    );
+
+    Ok(limits.subgroup_size)
+}
+
 pub struct Device {
     device: ash::Device,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
@@ -37,6 +67,10 @@ pub struct Device {
     fence: Fence,
     shader_module: vk::ShaderModule,
     pipeline_cache: RefCell<HashMap<(u64, String), vk::Pipeline>>,
+    /// Subgroup size reported by the physical device (32 on Arc B580, GTX 1650,
+    /// and most modern GPUs; 64/128 on some AMD and older Intel). Used for
+    /// host-side tile sizing of the GEMM kernel.
+    pub subgroup_size: u32,
 }
 
 impl Device {
@@ -60,8 +94,6 @@ impl Device {
             .properties
             .device_name_as_c_str()
             .map_or("?".to_string(), |name| name.to_string_lossy().to_string());
-
-        log::info!("vulkan device: [{vendor_id:x}:{device_id:x}] {device_type:?} - {name}");
 
         let extensions =
             Extensions::new(instance, physical_device).context("vulkan device init")?;
@@ -130,6 +162,13 @@ impl Device {
 
         log::info!("vulkan device: [{vendor_id:x}:{device_id:x}] {device_type:?} - {name}");
 
+        // Subgroup size for host-side tile sizing. The shader kernels already
+        // query it dynamically via `#[spirv(subgroup_size)]`; this lets the
+        // dispatch geometry follow the hardware too. Subgroup size is a
+        // device-wide property (not per queue family).
+        let subgroup_size = query_subgroup_size(instance, physical_device).unwrap_or(32);
+        log::info!("subgroup_size: {subgroup_size}");
+
         Ok(Self {
             device,
             memory_properties: memory_properties.memory_properties,
@@ -138,6 +177,7 @@ impl Device {
             command_pool,
             fence,
             shader_module,
+            subgroup_size,
             pipeline_cache: RefCell::new(HashMap::new()),
         })
     }
@@ -687,7 +727,15 @@ impl Device {
             x.len(),
             output.len()
         );
-        let params = matmul_gemv::Params { rows, cols };
+        // Tile the cols in chunks sized to whole subgroups: each thread then
+        // handles exactly one element per iteration with no idle lanes.
+        let s = self.subgroup_size.max(1);
+        let cols_per_iteration = (WG_SIZE / s).max(1) * s;
+        let params = matmul_gemv::Params {
+            rows,
+            cols,
+            cols_per_iteration,
+        };
         log::debug!("matmul_gemv: params={params:?}");
         let [pipeline] = self
             .create_compute_pipelines(&self.layouts.matmul_gemv, [c"matmul_gemv::matmul_gemv"])?;
@@ -695,6 +743,8 @@ impl Device {
         self.layouts
             .matmul_gemv
             .bind(&mut command_buffer, a, x, output, &params);
+        // One workgroup per output row; the kernel splits cols across its 256
+        // threads (subgroup-sized tiles) and reduces internally.
         command_buffer.dispatch(pipeline, rows, 1, 1)?;
         command_buffer.submit(self.queue, &self.fence)?;
         self.fence.wait()?;
@@ -703,6 +753,9 @@ impl Device {
 
     /// Write the result of a matrix multiply into the caller-provided `output`
     /// buffer (`[rows_m * cols_n]`), reused across calls to avoid allocation churn.
+    ///
+    /// Tile size is chosen dynamically based on the problem dimensions to
+    /// balance workgroup occupancy and memory bandwidth utilization.
     pub fn matmul_gemm(
         &self,
         a: &Buffer<f32>,
@@ -721,16 +774,39 @@ impl Device {
             b.len(),
             output.len()
         );
+
+        // Dynamic tile sizing: tile_m * tile_n == WG_SIZE (256) so all threads
+        // cooperate on one output tile. Align the tile height to the device's
+        // subgroup size so each row of the tile maps to whole subgroups
+        // (better load balance and shared-memory locality); never let tile_n
+        // exceed the actual output width. Falls back to 16 when the subgroup
+        // does not divide 256 evenly.
+        let tile_m = {
+            let s = self.subgroup_size;
+            if s > 0 && WG_SIZE % s == 0 && (WG_SIZE / s) >= 1 {
+                s
+            } else {
+                16
+            }
+        };
+        let tile_n = (WG_SIZE / tile_m).min(cols_n.max(1));
+
         let params = matmul_gemm::Params {
             rows_m,
             cols_k,
             cols_n,
+            tile_m,
+            tile_n,
+            num_subgroups: WG_SIZE / self.subgroup_size.max(1),
         };
         log::debug!("matmul_gemm: params={params:?}");
+
         let [pipeline] = self
             .create_compute_pipelines(&self.layouts.matmul_gemm, [c"matmul_gemm::matmul_gemm"])?;
-        let groups_x = cols_n.div_ceil(matmul_gemm::TILE);
-        let groups_y = rows_m.div_ceil(matmul_gemm::TILE);
+
+        let groups_x = cols_n.div_ceil(tile_n);
+        let groups_y = rows_m.div_ceil(tile_m);
+
         let mut command_buffer = self.command_pool.buffer()?;
         self.layouts
             .matmul_gemm
