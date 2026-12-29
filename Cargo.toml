@@ -18,11 +18,11 @@ unexpected_cfgs = { level = "allow", check-cfg = [
 [workspace.dependencies]
 # API
 ash = "0.38"
-ash-window = "0.13"
-gpu-allocator = { version = "0.28.0", default-features = false, features = [
-    "std",
-    "vulkan",
-] }
+
+# file
+serde_json = "1.0.157"
+gguf-rs = { version = "0.1.8", features = ["mmap"] }
+shimmytok = "0.8.5"
 
 # rust-gpu
 # While `cargo-gpu` is backwards compatible with older rust-gpu versions, easiest is to just match the versions exactly.
@@ -34,7 +34,7 @@ glam = { version = "0.34", default-features = false, features = ["bytemuck"] }
 bytemuck = { version = "1.24.0", features = ["derive"] }
 
 # other
-raw-window-handle = "0.6.2"
-winit = "0.30.0"
+log = "0.4.35"
 env_logger = "0.11.8"
 anyhow = "1.0.98"
+clap = { version = "4.6.10", features = ["derive"] }
