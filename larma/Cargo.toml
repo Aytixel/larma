@@ -32,6 +32,7 @@ log.workspace = true
 env_logger.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+bytesize.workspace = true
 
 
 [build-dependencies]
